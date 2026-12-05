@@ -9,7 +9,7 @@
     "test": "node --test"
   },
   "dependencies": {
-    "@csbc-dev/auth0": "^0.2.0",
+    "@csbc-dev/auth0": "^0.6.0",
     "ws": "^8.18.0"
   }
 }

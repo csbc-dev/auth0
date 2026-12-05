@@ -530,7 +530,8 @@ Since `<auth0-gate>` is CSBC + `wc-bindable-protocol`, it works with any framewo
 Custom elements are not in the default JSX / Vue intrinsic-element table, so TypeScript flags `<auth0-gate ref={ref}>` as "no such element" even though the runtime works. Add a one-time module augmentation per project — typically in `src/types/auth0-gate.d.ts`:
 
 ```ts
-// React (any version that exposes JSX.IntrinsicElements)
+// React 18.3+ / 19: augment the `react` module's JSX namespace.
+// @types/react 19 no longer reads the global `JSX` namespace.
 import type { DetailedHTMLProps, HTMLAttributes } from "react";
 import type { Auth, AuthLogout, AuthSession } from "@csbc-dev/auth0";
 
@@ -548,7 +549,7 @@ type Custom<T> = DetailedHTMLProps<HTMLAttributes<T>, T> & {
   popup?: string | boolean;
 };
 
-declare global {
+declare module "react" {
   namespace JSX {
     interface IntrinsicElements {
       "auth0-gate": Custom<Auth>;
@@ -584,11 +585,12 @@ Without this, the JSX / template type checker rejects the element at compile tim
 
 ```tsx
 import { useWcBindable } from "@wc-bindable/react";
-import type { AuthValues } from "@csbc-dev/auth0";
+import type { Auth, AuthValues } from "@csbc-dev/auth0";
 
 function AuthGuard() {
-  const [ref, { authenticated, user, loading }] =
-    useWcBindable<HTMLElement, AuthValues>();
+  // ref is a callback ref; auth is the element itself (null until attached).
+  const [ref, { authenticated, user, loading }, auth] =
+    useWcBindable<Auth, AuthValues>();
 
   return (
     <>
@@ -599,7 +601,7 @@ function AuthGuard() {
       {authenticated ? (
         <p>Welcome, {user?.name}</p>
       ) : (
-        <button onClick={() => ref.current?.login()}>Sign In</button>
+        <button onClick={() => auth?.login()}>Sign In</button>
       )}
     </>
   );
