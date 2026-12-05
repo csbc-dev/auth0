@@ -328,7 +328,7 @@ Remote mode keeps the same **observable error** default as local mode: Auth0 SDK
 
 The `trigger` one-way command follows the same contract.
 
-### Reject (catch-and-observe)
+### Reject (catch at the call site)
 
 | Method | Rejects on |
 |--------|------------|
@@ -341,12 +341,12 @@ The `trigger` one-way command follows the same contract.
 try {
   transport = await authEl.connect();
 } catch (err) {
-  // Also observable via `authEl.error` — pick one as authoritative
-  // (caller-side branching here vs. declarative UI from `error`).
+  // The rejection is the signal. `authEl.error` is set only when the
+  // Auth0 SDK could not issue the token; a WebSocket failure leaves it `null`.
 }
 ```
 
-Both the rejected error and `authEl.error` carry the same failure. To avoid double-handling, decide per call site which channel is authoritative — typically `connect` / `reconnect` / `refreshToken` in retry orchestration use the caller-side branch, while passive UI binds `error` for display.
+The rejection is the authoritative signal for these calls. `authEl.error` is set in one case only: the Auth0 SDK failed to issue the token. The call then rejects with the package's own message (`Failed to obtain access token.` / `Failed to refresh access token.`) while `error` holds the SDK's error. A WebSocket failure — a refused handshake, a server `throw` frame, a timeout, a closed transport — only rejects, and `error` stays `null`. UI that binds `error` alone does not see it: catch the rejection and keep the failure in your own state.
 
 ### Interaction with `<auth0-session>`
 

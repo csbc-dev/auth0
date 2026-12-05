@@ -1629,13 +1629,17 @@ The following Auth0 tenant settings are required for this specification to funct
 
 ### 11.1 Minimal Setup (React + useWcBindable)
 
+This is the imperative pattern (Pattern B of §3.7): the component calls `connect()` and owns the proxy. Do not mount `<auth0-session>` on the same `<auth0-gate>`.
+
+TypeScript needs a JSX declaration for `<auth0-gate>`; the one in `README-LOCAL.md` ("TypeScript: declaring the custom elements in JSX / templates") covers the attributes used here.
+
 ```tsx
 // App.tsx
-import { useState, useEffect, useRef } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { bind } from "@wc-bindable/core";
 import { useWcBindable } from "@wc-bindable/react";
-import { createRemoteCoreProxy } from "@wc-bindable/remote";
-import type { Auth } from "@csbc-dev/auth0";
-import type { AuthShellValues, AuthUser } from "@csbc-dev/auth0";
+import { createRemoteCoreProxy, type RemoteCoreProxy } from "@wc-bindable/remote";
+import type { Auth, AuthShellValues } from "@csbc-dev/auth0";
 import "@csbc-dev/auth0/auto"; // Register custom elements
 
 // --- AppCore wcBindable declaration (shared with server) ---
@@ -1659,9 +1663,15 @@ interface AppCoreValues {
   objects: string[];
 }
 
+const NO_APP_VALUES: AppCoreValues = { currentUser: null, permissions: [], objects: [] };
+
 function App() {
   // --- 1. Subscribe to <auth0-gate> element via useWcBindable ---
-  const [authRef, auth] = useWcBindable<Auth, AuthShellValues>({
+  //
+  // The hook returns a callback ref, the mirrored values, and the element
+  // itself (`null` until React attaches it). Commands go through the
+  // element: a callback ref has no `.current`.
+  const [authRef, auth, authEl] = useWcBindable<Auth, AuthShellValues>({
     authenticated: false,
     user: null,
     loading: false,
@@ -1676,85 +1686,103 @@ function App() {
   // `auth.connected`, which only means the WebSocket is open (transport
   // layer). See §3.1 "Semantics of connected" for details.
   const [synced, setSynced] = useState(false);
-  const [appValues, setAppValues] = useState<AppCoreValues>({
-    currentUser: null,
-    permissions: [],
-    objects: [],
-  });
-  const proxyRef = useRef<ReturnType<typeof createRemoteCoreProxy> | null>(null);
+  const [connectFailed, setConnectFailed] = useState(false);
+  const [appValues, setAppValues] = useState<AppCoreValues>(NO_APP_VALUES);
+  const proxyRef = useRef<RemoteCoreProxy | null>(null);
 
   // --- 3. On authentication success: WebSocket connect → build Core proxy ---
+  //
+  // Runs once per sign-in. `auth.connected` is deliberately not a
+  // dependency: it turns `true` inside connect(), and re-running the effect
+  // at that point would cancel the very run that is building the proxy.
+  // Recovering from a connection that is lost later is a separate step
+  // (§6.2.1) and is not shown here.
   useEffect(() => {
-    if (!auth.authenticated || auth.connected) return;
-
-    const el = authRef.current;
-    if (!el) return;
+    if (!authEl || !auth.authenticated) return;
 
     let cancelled = false;
+    let release: (() => void) | undefined;
 
     (async () => {
-      // connect() resolves after WebSocket open (connected=true)
-      const transport = await el.connect("wss://api.example.com/CSBC");
-      if (cancelled) return;
+      // connect() resolves after WebSocket open (connected=true). With no
+      // argument the URL is the element's `remote-url`. It rejects when the
+      // token cannot be obtained or the handshake fails. A failed handshake
+      // is not published as `auth.error`, so it is recorded here.
+      const transport = await authEl.connect().catch(() => {
+        if (!cancelled) setConnectFailed(true);
+        return null;
+      });
+      if (!transport || cancelled) return;
 
       const proxy = createRemoteCoreProxy(AppCoreDeclaration, transport);
       proxyRef.current = proxy;
 
       // bind() fires the callback with initial values once sync completes.
       // The first batch of callbacks signals that the Core is ready.
-      const { bind } = await import("@wc-bindable/core");
       let firstBatch = true;
-      bind(proxy, (name, value) => {
+      const unbind = bind(proxy, (name, value) => {
         setAppValues((prev) => ({ ...prev, [name]: value }));
         if (firstBatch) {
           firstBatch = false;
           // Defer so all sync properties are applied before rendering
-          queueMicrotask(() => { setSynced(true); });
+          queueMicrotask(() => { if (!cancelled) setSynced(true); });
         }
       });
+      release = () => { unbind(); proxy.dispose(); };
     })();
 
-    return () => { cancelled = true; };
-  }, [auth.authenticated, auth.connected]);
+    // On logout or unmount, <auth0-gate> closes the WebSocket itself (§3.7).
+    // Drop the proxy and the values that came through it.
+    return () => {
+      cancelled = true;
+      release?.();
+      proxyRef.current = null;
+      setSynced(false);
+      setConnectFailed(false);
+      setAppValues(NO_APP_VALUES);
+    };
+  }, [authEl, auth.authenticated]);
 
   // --- 4. UI ---
+  let view: ReactNode;
   if (auth.loading) {
-    return <div>Loading...</div>;
-  }
-
-  if (!auth.authenticated) {
-    return (
-      <>
-        {/* auth0-gate element (hidden, manages auth state) */}
-        <auth0-gate
-          ref={authRef}
-          domain="your-tenant.auth0.com"
-          client-id="your-client-id"
-          audience="https://api.example.com"
-          use-refresh-tokens
-        />
-        <button onClick={() => authRef.current?.login()}>
-          Log in
-        </button>
-      </>
+    view = <div>Loading...</div>;
+  } else if (!auth.authenticated) {
+    view = <button onClick={() => authEl?.login()}>Log in</button>;
+  } else if (connectFailed) {
+    view = <div>Could not connect to the server.</div>;
+  } else if (!synced) {
+    // Gate on `synced`, not `auth.connected`.
+    // connected=true means WebSocket is open; synced=true means the
+    // server has verified the token, built Cores, and returned initial values.
+    view = <div>Connecting to server...</div>;
+  } else {
+    view = (
+      <MainApp
+        user={appValues.currentUser}
+        permissions={appValues.permissions}
+        objects={appValues.objects}
+        onUpload={(file) => proxyRef.current?.invoke("requestUpload", file.name, file.size)}
+        onDelete={(key) => proxyRef.current?.invoke("deleteObject", key)}
+      />
     );
   }
 
-  // Gate on `synced`, not `auth.connected`.
-  // connected=true means WebSocket is open; synced=true means the
-  // server has verified the token, built Cores, and returned initial values.
-  if (!synced) {
-    return <div>Connecting to server...</div>;
-  }
-
+  // <auth0-gate> (hidden, manages auth state) stays mounted in every state.
+  // Removing it from the DOM closes the WebSocket (§3.7) and ends the
+  // subscription above. A non-empty `remote-url` puts it in remote mode.
   return (
-    <MainApp
-      user={appValues.currentUser}
-      permissions={appValues.permissions}
-      objects={appValues.objects}
-      onUpload={(file) => proxyRef.current?.invoke("requestUpload", file.name, file.size)}
-      onDelete={(key) => proxyRef.current?.invoke("deleteObject", key)}
-    />
+    <>
+      <auth0-gate
+        ref={authRef}
+        domain="your-tenant.auth0.com"
+        client-id="your-client-id"
+        audience="https://api.example.com"
+        remote-url="wss://api.example.com/CSBC"
+        use-refresh-tokens
+      />
+      {view}
+    </>
   );
 }
 ```
