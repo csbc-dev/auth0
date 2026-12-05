@@ -69,7 +69,7 @@ type Custom<T> = DetailedHTMLProps<HTMLAttributes<T>, T> & {
   popup?: string | boolean;
 };
 
-declare global {
+declare module "react" {
   namespace JSX {
     interface IntrinsicElements {
       "auth0-gate": Custom<Auth>;
@@ -78,6 +78,8 @@ declare global {
   }
 }
 ```
+
+The augmentation targets the `react` module's `JSX` namespace, not the global one: `@types/react` 19 no longer reads the global `JSX` namespace.
 
 Plain JS users: skip this step entirely.
 
@@ -94,8 +96,9 @@ import type { Auth, AuthValues } from "@csbc-dev/auth0";
 const env = import.meta.env;
 
 export default function App() {
-  // ref is auto-attached to the element below; values updates reactively.
-  const [authRef, { authenticated, user, loading, error }] =
+  // authRef is a callback ref for the element below; values updates reactively;
+  // auth is the element itself (null until React attaches it).
+  const [authRef, { authenticated, user, loading, error }, auth] =
     useWcBindable<Auth, AuthValues>();
 
   return (
@@ -112,14 +115,14 @@ export default function App() {
       {error && <p style={{ color: "red" }}>{String(error.message ?? error)}</p>}
 
       {!loading && !authenticated && (
-        <button onClick={() => authRef.current?.login()}>Sign in</button>
+        <button onClick={() => auth?.login()}>Sign in</button>
       )}
 
       {authenticated && (
         <>
           <p>Welcome, {user?.name}</p>
           <button onClick={() =>
-            authRef.current?.logout({ logoutParams: { returnTo: window.location.origin } })
+            auth?.logout({ logoutParams: { returnTo: window.location.origin } })
           }>
             Sign out
           </button>
@@ -148,15 +151,15 @@ The token is intentionally NOT in the bindable surface. Call `getToken()` from a
 import { useEffect, useState } from "react";
 
 function UserData() {
-  const [authRef, { authenticated }] = useWcBindable<Auth, AuthValues>();
+  const [authRef, { authenticated }, auth] = useWcBindable<Auth, AuthValues>();
   const [data, setData] = useState<unknown>(null);
 
   useEffect(() => {
-    if (!authenticated || !authRef.current) return;
+    if (!authenticated || !auth) return;
     let cancelled = false;
 
     (async () => {
-      const token = await authRef.current!.getToken();
+      const token = await auth.getToken();
       if (!token || cancelled) return;
       const res = await fetch("/api/me", {
         headers: { Authorization: `Bearer ${token}` },
@@ -165,7 +168,7 @@ function UserData() {
     })();
 
     return () => { cancelled = true; };
-  }, [authenticated]);
+  }, [authenticated, auth]);
 
   return <pre>{JSON.stringify(data, null, 2)}</pre>;
 }
@@ -177,11 +180,13 @@ function UserData() {
 
 ## Patterns to know
 
+In the snippets below, `auth` is the element: the third value `useWcBindable` returns. The first value is a callback ref, so it has no `.current`.
+
 ### Triggering login from outside a button
 
 ```tsx
-authRef.current?.login();                    // redirect (default)
-authRef.current?.login({ appState: { ... } });
+auth?.login();                    // redirect (default)
+auth?.login({ appState: { ... } });
 ```
 
 For popup mode, add `popup` to the element:
@@ -193,9 +198,9 @@ For popup mode, add `popup` to the element:
 ### Reading state imperatively
 
 ```tsx
-authRef.current?.authenticated;     // boolean
-authRef.current?.user;              // user profile or null
-await authRef.current?.connectedCallbackPromise;  // wait for init
+auth?.authenticated;     // boolean
+auth?.user;              // user profile or null
+await auth?.connectedCallbackPromise;  // wait for init
 ```
 
 ### Errors
