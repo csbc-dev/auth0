@@ -36,7 +36,7 @@ If any check fails, stop and report. Do not attempt fixes unless the user asks.
 
 ## Local-path dependency check (MANDATORY before publish)
 
-`package.json` resolves `@wc-bindable/core` and `@wc-bindable/remote` from the npm registry (`^0.10.0` at the time of writing). This check stays as a guard against a temporary local pointer — e.g. a `file:` reference to a sibling `wc-bindable-protocol` checkout while testing an unreleased upstream change — slipping into a release. **`npm publish` will refuse to publish a package whose `dependencies` contain a `file:` URI** — and even if a registry accepted it, downstream `npm install @csbc-dev/auth0` on any machine without that exact directory layout would fail.
+`package.json` resolves `@wc-bindable/core` and `@wc-bindable/remote` from the npm registry (`^0.14.0` at the time of writing). This check stays as a guard against a temporary local pointer — e.g. a `file:` reference to a sibling `wc-bindable-protocol` checkout while testing an unreleased upstream change — slipping into a release. **`npm publish` will refuse to publish a package whose `dependencies` contain a `file:` URI** — and even if a registry accepted it, downstream `npm install @csbc-dev/auth0` on any machine without that exact directory layout would fail.
 
 Procedure:
 
