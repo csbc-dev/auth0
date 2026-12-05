@@ -1640,6 +1640,7 @@ import { bind } from "@wc-bindable/core";
 import { useWcBindable } from "@wc-bindable/react";
 import { createRemoteCoreProxy, type RemoteCoreProxy } from "@wc-bindable/remote";
 import type { Auth, AuthShellValues } from "@csbc-dev/auth0";
+import { MainApp } from "./MainApp"; // Defined in §11.2
 import "@csbc-dev/auth0/auto"; // Register custom elements
 
 // --- AppCore wcBindable declaration (shared with server) ---
@@ -1657,7 +1658,7 @@ const AppCoreDeclaration = {
   ],
 };
 
-interface AppCoreValues {
+export interface AppCoreValues {
   currentUser: { sub: string; email?: string; name?: string } | null;
   permissions: string[];
   objects: string[];
@@ -1814,12 +1815,53 @@ export function useRemoteCore<V extends object>(
 }
 ```
 
-```tsx
-// MainApp.tsx — Subscribe to proxy via useRemoteCore
-import { useRemoteCore } from "./useRemoteCore";
-import type { RemoteCoreProxy } from "@wc-bindable/remote";
+`<MainApp>` is the component §11.1 renders. It takes plain props and knows nothing about the proxy:
 
-function MainApp({ proxy }: { proxy: RemoteCoreProxy }) {
+```tsx
+// MainApp.tsx — The component §11.1 renders
+interface MainAppProps {
+  user: { sub: string; email?: string; name?: string } | null;
+  permissions: string[];
+  objects: string[];
+  onUpload: (file: File) => void;
+  onDelete: (key: string) => void;
+}
+
+export function MainApp({ user, permissions, objects, onUpload, onDelete }: MainAppProps) {
+  return (
+    <div>
+      <h1>Welcome, {user?.name ?? "User"}</h1>
+      <p>Permissions: {permissions.join(", ")}</p>
+      <ul>
+        {objects.map((obj) => (
+          <li key={obj}>
+            {obj}
+            <button onClick={() => onDelete(obj)}>Delete</button>
+          </li>
+        ))}
+      </ul>
+      <input
+        type="file"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) onUpload(file);
+        }}
+      />
+    </div>
+  );
+}
+```
+
+§11.1 mirrors the proxy's values in `App` and passes them down. A component that is handed the proxy can instead subscribe by itself with the hook, and render the same `<MainApp>`:
+
+```tsx
+// RemoteMainApp.tsx — Subscribe to proxy via useRemoteCore
+import { useRemoteCore } from "./useRemoteCore";
+import { MainApp } from "./MainApp";
+import type { RemoteCoreProxy } from "@wc-bindable/remote";
+import type { AppCoreValues } from "./App";
+
+export function RemoteMainApp({ proxy }: { proxy: RemoteCoreProxy }) {
   const app = useRemoteCore<AppCoreValues>(proxy, {
     currentUser: null,
     permissions: [],
@@ -1827,24 +1869,18 @@ function MainApp({ proxy }: { proxy: RemoteCoreProxy }) {
   });
 
   return (
-    <div>
-      <h1>Welcome, {app.currentUser?.name ?? "User"}</h1>
-      <p>Permissions: {app.permissions.join(", ")}</p>
-      <ul>
-        {app.objects.map((obj) => (
-          <li key={obj}>
-            {obj}
-            <button onClick={() => proxy.invoke("deleteObject", obj)}>Delete</button>
-          </li>
-        ))}
-      </ul>
-      <button onClick={() => proxy.invoke("requestUpload", "new-file.txt", 1024)}>
-        Upload
-      </button>
-    </div>
+    <MainApp
+      user={app.currentUser}
+      permissions={app.permissions}
+      objects={app.objects}
+      onUpload={(file) => proxy.invoke("requestUpload", file.name, file.size)}
+      onDelete={(key) => proxy.invoke("deleteObject", key)}
+    />
   );
 }
 ```
+
+To pass the proxy as a prop, `App` keeps it in state (`useState`) instead of the ref used in §11.1.
 
 ### 11.3 Minimal Setup (Server)
 
