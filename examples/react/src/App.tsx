@@ -50,14 +50,17 @@ function errorText(err: unknown): string {
 const env = import.meta.env;
 
 export default function App() {
-  const [authRef, authValues] = useWcBindable<Auth, AuthValues>();
+  // The hook returns a callback ref, the mirrored values, and the bound element.
+  // Commands go through the element, not through the ref.
+  const [authRef, authValues, authEl] = useWcBindable<Auth, AuthValues>();
   const [sessionRef, sessionValues] = useWcBindable<AuthSession, SessionValues>();
   // Bind directly on the payload child — the session mirrors property
   // updates onto it as own data properties + the user-declared events,
   // so `useWcBindable` against the facade sees the live Core surface
-  // with no manual proxy bridging. The same ref is what we call command
-  // forwarders through in the click handlers below; no second ref needed.
-  const [facadeRef, facadeValues] = useWcBindable<FacadeElement, FacadeValues>();
+  // with no manual proxy bridging. The element the hook returns is what we
+  // call command forwarders through in the click handlers below; no second
+  // ref needed.
+  const [facadeRef, facadeValues, facadeEl] = useWcBindable<FacadeElement, FacadeValues>();
 
   const status =
     authValues.loading           ? "Loading Auth0…" :
@@ -89,10 +92,10 @@ export default function App() {
         {sessionValues.error && <p style={{ color: "#b00" }}>Session error: {errorText(sessionValues.error)}</p>}
 
         {!authValues.loading && !authValues.authenticated && (
-          <button type="button" onClick={() => authRef.current?.login()}>Sign in</button>
+          <button type="button" onClick={() => authEl?.login()}>Sign in</button>
         )}
         {authValues.authenticated && (
-          <button type="button" onClick={() => authRef.current?.logout({ logoutParams: { returnTo: window.location.origin } })}>
+          <button type="button" onClick={() => authEl?.logout({ logoutParams: { returnTo: window.location.origin } })}>
             Sign out
           </button>
         )}
@@ -103,9 +106,9 @@ export default function App() {
           <p>Count: <strong>{facadeValues.count ?? 0}</strong></p>
           <p style={{ color: "#666" }}>Connected as: {facadeValues.connectedUser ?? ""}</p>
           <Row>
-            <button type="button" onClick={() => facadeRef.current?.increment?.()?.catch(reportCmdError)}>+1</button>
-            <button type="button" onClick={() => facadeRef.current?.decrement?.()?.catch(reportCmdError)}>−1</button>
-            <button type="button" onClick={() => facadeRef.current?.reset?.()?.catch(reportCmdError)}>Reset</button>
+            <button type="button" onClick={() => facadeEl?.increment?.()?.catch(reportCmdError)}>+1</button>
+            <button type="button" onClick={() => facadeEl?.decrement?.()?.catch(reportCmdError)}>−1</button>
+            <button type="button" onClick={() => facadeEl?.reset?.()?.catch(reportCmdError)}>Reset</button>
           </Row>
         </Section>
       )}

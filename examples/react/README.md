@@ -29,4 +29,4 @@ Make sure the [example server](../server/) is running first.
 3. It synchronously registers `bind(proxy, ...)`.
 4. Inside the first `bind` callback, it queues a microtask that flips `ready` to `true`.
 
-The buttons are rendered inside `{sessionValues.ready && ...}`, so by the time a click handler runs the forwarders are installed. The `facadeRef.current?.increment?.()` expression still keeps the optional chains: the outer one guards a transiently null React ref, and the inner one keeps the type honest about the pre-connect state of the element. Both are zero-cost at runtime under the `ready` render guard.
+The buttons are rendered inside `{sessionValues.ready && ...}`, so by the time a click handler runs the forwarders are installed. The `facadeEl?.increment?.()` expression still keeps the optional chains: the outer one guards the element that `useWcBindable` returns as its third value, which is `null` until React attaches it, and the inner one keeps the type honest about the pre-connect state of the element. Both are zero-cost at runtime under the `ready` render guard.

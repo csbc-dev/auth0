@@ -6,6 +6,11 @@
 // `<auth0-logout>` is declared but unused here (this example logs out via a
 // plain button calling `auth.logout()`). The vue example's auth0-gate.d.ts
 // keeps the same full set for parity.
+//
+// React 19 (@types/react@19) moved the JSX namespace under `React.JSX` and no
+// longer reads the *global* `namespace JSX`. With the automatic `react-jsx`
+// runtime the type-checker resolves intrinsic elements from the `react`
+// module's JSX namespace, so we augment that instead of `global`.
 
 import type { DetailedHTMLProps, HTMLAttributes } from "react";
 import type { Auth, AuthLogout, AuthSession } from "@csbc-dev/auth0";
@@ -23,7 +28,7 @@ type Custom<T> = DetailedHTMLProps<HTMLAttributes<T>, T> & {
   popup?: string | boolean;
 };
 
-declare global {
+declare module "react" {
   namespace JSX {
     interface IntrinsicElements {
       "auth0-gate": Custom<Auth>;
