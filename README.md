@@ -53,7 +53,7 @@ npm install @csbc-dev/auth0 @auth0/auth0-spa-js
 
 Remote deployments additionally need `@wc-bindable/remote`.
 
-> **`@wc-bindable/*` version:** this package depends on `@wc-bindable/core` and `@wc-bindable/remote` `^0.10.0`, resolved from the npm registry (a plain `npm install` is enough to work on it from source). `@wc-bindable/remote` 0.10 only puts JSON values on the wire — command arguments, command return values and Core property values must be JSON (no `undefined` fields, `Date`s, class instances or DOM `Event`s). See [README-REMOTE.md §Wire values must be JSON](README-REMOTE.md#wire-values-must-be-json).
+> **`@wc-bindable/*` version:** this package depends on `@wc-bindable/core` and `@wc-bindable/remote` `^0.14.0`, resolved from the npm registry (a plain `npm install` is enough to work on it from source), and needs Node.js 22 or later, as they do. Since 0.10, `@wc-bindable/remote` only puts JSON values on the wire — command arguments, command return values and Core property values must be JSON (no `undefined` fields, `Date`s, class instances or DOM `Event`s). See [README-REMOTE.md §Wire values must be JSON](README-REMOTE.md#wire-values-must-be-json).
 
 ## Which doc should I read?
 

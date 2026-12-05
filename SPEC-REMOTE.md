@@ -1936,12 +1936,12 @@ packages/auth0/src/
 
 ### Client-Side (`dependencies`)
 - `@auth0/auth0-spa-js` — Auth0 SPA SDK (dynamic import)
-- `@wc-bindable/core` (`^0.10.0`) — `bind()`, `isWcBindable()`
-- `@wc-bindable/remote` (`^0.10.0`) — `RemoteCoreProxy`, `WebSocketClientTransport`. 0.10 is the first version that enforces the JsonValue wire contract (§5.0)
+- `@wc-bindable/core` (`^0.14.0`) — `bind()`, `isWcBindable()`
+- `@wc-bindable/remote` (`^0.14.0`) — `RemoteCoreProxy`, `WebSocketClientTransport`. 0.10 was the first version that enforces the JsonValue wire contract (§5.0)
 
 ### Server-Side (`dependencies`)
 - `jose` — JWT verification, JWKS retrieval
-- `@wc-bindable/remote` (`^0.10.0`) — `RemoteShellProxy`, `WebSocketServerTransport`
+- `@wc-bindable/remote` (`^0.14.0`) — `RemoteShellProxy`, `WebSocketServerTransport`. 0.13 fixed two ways a peer could end the other side's process, which matters here because the server faces untrusted browsers
 - `ws` — WebSocket server (may also be listed as `peerDependencies`)
 
 ---
