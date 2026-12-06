@@ -207,7 +207,7 @@ interface AuthShellOptions {
   audience?: string;
   /** OAuth scope (default: "openid profile email") */
   scope?: string;
-  /** Redirect URI (default: window.location.origin) */
+  /** Redirect URI after login. No default: when omitted, `redirect_uri` is not sent to Auth0 */
   redirectUri?: string;
   /** Cache location (default: "memory") */
   cacheLocation?: "memory" | "localstorage";
@@ -1910,7 +1910,7 @@ const transport = await authShell.connect("wss://api.example.com/CSBC");
 const proxy = createRemoteCoreProxy(AppCoreDeclaration, transport);
 
 // Start exp-based refresh scheduler (refreshes 30s before expiry)
-const stopRefresh = scheduleTokenRefresh(authShell);
+const stopRefresh = scheduleTokenRefresh(authShell, proxy);
 
 // On logout or unmount:
 stopRefresh();
@@ -1936,7 +1936,7 @@ async function handleDisconnect(authShell: AuthShell, proxy: RemoteCoreProxy) {
 try {
   await proxy.invoke("deleteAllObjects");
 } catch (e) {
-  if (e.message === "STEP_UP_REQUIRED") {
+  if (e instanceof Error && e.message === "STEP_UP_REQUIRED") {
     // Re-authentication flow
     await authShell.login({
       acr_values: "http://schemas.openid.net/pape/policies/2007/06/multi-factor",
@@ -1947,12 +1947,15 @@ try {
 
 // Server-side Core
 async deleteAllObjects(): Promise<void> {
-  if (!this._user.raw["amr"]?.includes("mfa")) {
+  const amr = this._user.raw["https://api.example.com/amr"];
+  if (!Array.isArray(amr) || !amr.includes("mfa")) {
     throw new Error("STEP_UP_REQUIRED");
   }
   // ... actual deletion logic
 }
 ```
+
+The server reads a namespaced custom claim, not `amr`. Auth0 documents `amr` as an ID token claim and lists it among the claim names an Action cannot set, so an access token is not expected to carry it. The tenant's post-login Action has to do two things: require MFA when the request carries the `acr_values` above, and add the claim (here `https://api.example.com/amr`) to the access token once the session has completed MFA. See Auth0's [step-up authentication](https://auth0.com/docs/secure/multi-factor-authentication/step-up-authentication/configure-step-up-authentication-for-web-apps) and [custom claims](https://auth0.com/docs/secure/tokens/json-web-tokens/create-custom-claims) documentation.
 
 ---
 
