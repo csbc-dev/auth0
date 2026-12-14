@@ -127,6 +127,7 @@ loginBtn.addEventListener("click", () => auth.login());
 // Authenticated fetch — token comes from getToken(), never from data-wcs.
 fetchBtn.addEventListener("click", async () => {
   const token = await auth.getToken();
+  if (!token) return; // see auth.error
   const res = await fetch("/api/me", { headers: { Authorization: `Bearer ${token}` } });
   resultEl.textContent = await res.text();
 });

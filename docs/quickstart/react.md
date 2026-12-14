@@ -65,8 +65,10 @@ type Custom<T> = DetailedHTMLProps<HTMLAttributes<T>, T> & {
   audience?: string;
   scope?: string;
   "cache-location"?: "memory" | "localstorage";
-  "use-refresh-tokens"?: string | boolean;
-  popup?: string | boolean;
+  // "false", not {false}: React leaves an attribute out when its value is
+  // `false`, and leaving this one out means `true`.
+  "use-refresh-tokens"?: "true" | "false";
+  popup?: boolean;
 };
 
 declare module "react" {
@@ -145,13 +147,14 @@ Make sure `http://localhost:5173` is in your Auth0 SPA's **Allowed Callback URLs
 
 ## Authenticated fetch
 
-The token is intentionally NOT in the bindable surface. Call `getToken()` from an effect or event handler:
+The token is intentionally NOT in the bindable surface. Call `getToken()` from an effect or event handler. Pass the element and its state down from the component that renders `<auth0-gate>`; calling `useWcBindable()` again would create a second, unattached ref:
 
 ```tsx
 import { useEffect, useState } from "react";
+import type { Auth } from "@csbc-dev/auth0";
 
-function UserData() {
-  const [authRef, { authenticated }, auth] = useWcBindable<Auth, AuthValues>();
+// <UserData auth={auth} authenticated={authenticated} /> in App
+function UserData({ auth, authenticated }: { auth: Auth | null; authenticated?: boolean }) {
   const [data, setData] = useState<unknown>(null);
 
   useEffect(() => {
@@ -186,7 +189,11 @@ In the snippets below, `auth` is the element: the third value `useWcBindable` re
 
 ```tsx
 auth?.login();                    // redirect (default)
-auth?.login({ appState: { ... } });
+auth?.login({ appState: { returnTo: location.pathname } });
+
+// after the redirect
+await auth?.connectedCallbackPromise;
+auth?.appState;                   // { returnTo: "..." }, or null
 ```
 
 For popup mode, add `popup` to the element:

@@ -71,7 +71,7 @@ When `<auth0-gate>` connects to the DOM, it initializes the Auth0 client, handle
     id="auth"
     domain="example.auth0.com"
     client-id="your-client-id"
-    redirect-uri="/callback"
+    redirect-uri="https://app.example.com/callback"
     audience="https://api.example.com"
     data-wcs="
       authenticated: isLoggedIn;
@@ -133,10 +133,10 @@ Use `trigger` to initiate login from a state method:
 
 - writing `true` starts `login()`
 - it resets itself to `false` after completion
-- the reset emits `auth0-gate:trigger-changed`
+- both transitions emit `auth0-gate:trigger-changed`, so a bound spinner can follow the login
 
 ```
-external write:  false → true   No event (triggers login)
+external write:  false → true   Dispatches auth0-gate:trigger-changed, starts login
 auto-reset:      true  → false  Dispatches auth0-gate:trigger-changed
 ```
 
@@ -155,7 +155,7 @@ Use the `popup` attribute to open a popup window instead of redirecting:
 
 ### 4. Authenticated API requests
 
-This is the core reason to use local mode. The access token is omitted from the bindable surface (security — see §State Surface), so you drive outbound fetches from an imperative bridge: the `auth0-gate:authenticated-changed` event plus the `getToken()` method.
+This is the core reason to use local mode. The access token is omitted from the bindable surface (security — see §State Surface), so you drive outbound fetches from an imperative bridge: the `authenticated` state plus the `getToken()` method.
 
 ```html
 <auth0-gate
@@ -166,13 +166,17 @@ This is the core reason to use local mode. The access token is omitted from the 
 </auth0-gate>
 
 <script type="module">
-  const auth = document.getElementById("auth");
-  await auth.connectedCallbackPromise;
+  import { bind } from "https://esm.run/@wc-bindable/core";
 
-  // Re-run on every login / logout transition.
-  auth.addEventListener("auth0-gate:authenticated-changed", async (e) => {
-    if (!e.detail) return; // logged out — nothing to fetch
+  const auth = document.getElementById("auth");
+
+  // bind() delivers the current value first, then every change. A bare
+  // event listener is easy to register too late: after a redirect login the
+  // user is signed in by the time initialization has finished.
+  bind(auth, async (name, value) => {
+    if (name !== "authenticated" || !value) return;
     const token = await auth.getToken();
+    if (!token) return; // no token to be had — see auth.error
     const res = await fetch("/api/users", {
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -245,9 +249,9 @@ The `trigger` one-way command follows the same contract — triggering a failed 
 
 ### Exceptions: these paths DO reject
 
-A small set of failures are programmer / I/O errors that cannot be meaningfully represented as UI state, so they reject:
+A small set of failures are programmer / I/O errors that cannot be meaningfully represented as UI state, so they reject. Nothing on the element throws synchronously: `await` the call, or use `.catch()`.
 
-- **Precondition violations** (synchronous throw): calling `getToken()` before `initialize()`, calling `getToken()` in remote mode, missing `domain` / `client-id`, missing `remote-url` for `connect()`.
+- **Precondition violations**: missing `domain` / `client-id`, calling `login()` / `logout()` / `getToken()` on an element whose initialization has failed, calling `getToken()` in remote mode, missing `remote-url` or `audience` for `connect()`. An initialization that failed leaves its cause in `error`.
 - **WebSocket I/O** (remote mode only): `connect()` / `reconnect()` reject on handshake failure; `refreshToken()` rejects on timeout, close, or send error. See [README-REMOTE.md](README-REMOTE.md).
 
 ### Practical rule
@@ -314,6 +318,16 @@ unbind();
 
 > **Note:** `AuthCore` requires browser globals (`location`, `history`) for redirect callback handling, and depends on `@auth0/auth0-spa-js` which itself requires a browser environment. "Headless" here means **without the Shell element**, not without a browser.
 
+## Staying signed in across page reloads
+
+With the defaults, **reloading the page signs the user out of the page**: `cache-location="memory"` drops the tokens, and with `use-refresh-tokens` the Auth0 SDK does not look for the Auth0 session either. The Auth0 session itself is still there, so the next `login()` usually returns at once without asking for a password.
+
+| You want | Set | Price |
+|----------|-----|-------|
+| Nothing persisted in the browser | the defaults | One `login()` after every reload |
+| A reload that keeps the user signed in | `cache-location="localstorage"` | Tokens survive in `localStorage`, where an XSS can read them |
+| The same without `localStorage` | `use-refresh-tokens="false"` | The SDK asks Auth0 through an iframe. Browsers that block third-party cookies break it unless the tenant uses a custom domain on your own site |
+
 ## Redirect Callback
 
 When the user returns from Auth0's login page, the URL contains `code` and `state` query parameters. `<auth0-gate>` automatically detects and processes this callback during initialization:
@@ -324,7 +338,24 @@ When the user returns from Auth0's login page, the URL contains `code` and `stat
 
 No additional configuration or route handling is required.
 
+### Returning to where the user was
+
+Auth0 brings the user back to `redirect-uri`, not to the page they came from. Pass `appState` to `login()`; it comes back with the callback:
+
+```js
+await auth.login({ appState: { returnTo: location.pathname } });
+
+// after the redirect
+await auth.connectedCallbackPromise;
+if (auth.appState?.returnTo) router.replace(auth.appState.returnTo);
+```
+
+`appState` is a JS-only property, and `null` on every page load that processed no callback. The other options of `login()` are Auth0 authorization parameters. In `popup` mode the page is never left, so `appState` is ignored.
+
 ### Caveats
+
+- **Another OAuth flow on the same page.** A URL with both `code` and `state` is taken for Auth0's. If it is not, `error` reports `Invalid state`, the parameters stay in the URL, and a user who already has a session stays signed in.
+- **One `<auth0-gate>` per page.** Only one of them can redeem the `code`. A second one ends up signed out with the same error.
 
 - **Only `code` and `state` are stripped.** Auth0 may also append `session_state` on success or `error` / `error_description` on failure. Those parameters are intentionally **left in place** so application code can inspect them — `error` / `error_description` in particular are useful for surfacing OIDC-level failures that never reach `handleRedirectCallback()`. If you don't want them visible in the address bar, strip them yourself after `await authEl.connectedCallbackPromise`.
 - **SPA routers may not see the URL change.** `history.replaceState()` does not fire a `popstate` event, so React Router / Vue Router / TanStack Router will not re-evaluate routes after the strip. In practice this is fine — the strip only removes query parameters, not the path — but if your route depends on `useSearchParams()` / `useRoute().query`, force a re-read after `connectedCallbackPromise` resolves, or take ownership of the redirect URL yourself by intercepting before `<auth0-gate>` initializes.
@@ -343,6 +374,7 @@ console.log(authEl.user);          // user profile or null
 console.log(authEl.token);         // access token or null (local mode only)
 console.log(authEl.loading);       // boolean
 console.log(authEl.error);         // error or null
+console.log(authEl.appState);      // what login({ appState }) was given, after the redirect
 
 // Access underlying Auth0 client
 console.log(authEl.client);        // Auth0Client instance
@@ -376,12 +408,12 @@ This is a convenience feature. In wc-bindable applications, **state-driven trigg
 |-----------|------|---------|-------------|
 | `domain` | `string` | — | Auth0 tenant domain |
 | `client-id` | `string` | — | Auth0 application client ID |
-| `redirect-uri` | `string` | — | Redirect URI after login |
+| `redirect-uri` | `string` | — | Redirect URI after login. An absolute URL, exactly as listed under **Allowed Callback URLs** in the Auth0 application — it is sent as written |
 | `audience` | `string` | — | API audience identifier (optional — omit for ID-token-only flows; required for Bearer-token API calls and for remote mode) |
 | `scope` | `string` | `openid profile email` | OAuth scopes |
-| `cache-location` | `"memory" \| "localstorage"` | `memory` | Token cache location |
+| `cache-location` | `"memory" \| "localstorage"` | `memory` | Token cache location. Decides what a [page reload](#staying-signed-in-across-page-reloads) does |
 | `use-refresh-tokens` | `boolean` | `true` | Use refresh tokens for silent renewal. Set `use-refresh-tokens="false"` to opt out |
-| `popup` | `boolean` | `false` | Use popup instead of redirect for login |
+| `popup` | `boolean` | `false` | Use popup instead of redirect for login. `popup="false"` is the same as leaving it out |
 | `mode` | `"local" \| "remote"` | inferred | Explicit deployment mode. Defaults to `local` unless `remote-url` is set to a non-empty value (empty `remote-url=""` is treated as unset — see [README-REMOTE.md](README-REMOTE.md)) |
 
 | Property | Type | Bindable? | Description |
@@ -393,6 +425,7 @@ This is a convenience feature. In wc-bindable applications, **state-driven trigg
 | `trigger` | `boolean` | yes | Set to `true` to execute login |
 | `token` | `string \| null` | **no — JS only** | Access token. Reachable as `authEl.token`; absent from the `data-wcs` bindable surface for security. **Remote mode: always `null`.** |
 | `client` | `Auth0Client` | no — JS only | Underlying Auth0 client instance |
+| `appState` | `unknown` | no — JS only | The `appState` given to `login()`, once the [redirect callback](#returning-to-where-the-user-was) brought it back; otherwise `null` |
 | `mode` | `"local" \| "remote"` | no | Resolved mode (see attribute) |
 
 | Method | Description |
@@ -545,8 +578,10 @@ type Custom<T> = DetailedHTMLProps<HTMLAttributes<T>, T> & {
   "remote-url"?: string;
   mode?: "local" | "remote";
   "cache-location"?: "memory" | "localstorage";
-  "use-refresh-tokens"?: string | boolean;
-  popup?: string | boolean;
+  // "false", not {false}: React leaves an attribute out when its value is
+  // `false`, and leaving these two out means `true`.
+  "use-refresh-tokens"?: "true" | "false";
+  popup?: boolean;
 };
 
 declare module "react" {
@@ -558,7 +593,7 @@ declare module "react" {
         target?: string;
         core?: string;
         url?: string;
-        "auto-connect"?: string | boolean;
+        "auto-connect"?: "true" | "false";
       };
     }
   }
@@ -613,18 +648,20 @@ function AuthGuard() {
 ```vue
 <script setup lang="ts">
 import { useWcBindable } from "@wc-bindable/vue";
-import type { AuthValues } from "@csbc-dev/auth0";
+import type { Auth, AuthValues } from "@csbc-dev/auth0";
 
-const { ref, values } = useWcBindable<HTMLElement, AuthValues>();
+// Keep the pair in one object. A ref that is a top-level binding of its own
+// is unwrapped in the template, so `:ref="ref"` would pass its value (null).
+const gate = useWcBindable<Auth, AuthValues>();
 </script>
 
 <template>
-  <auth0-gate :ref="ref"
+  <auth0-gate :ref="gate.ref"
     domain="example.auth0.com"
     client-id="your-client-id" />
-  <p v-if="values.loading">Loading...</p>
-  <p v-else-if="values.authenticated">Welcome, {{ values.user?.name }}</p>
-  <button v-else @click="ref.value?.login()">Sign In</button>
+  <p v-if="gate.values.loading">Loading...</p>
+  <p v-else-if="gate.values.authenticated">Welcome, {{ gate.values.user?.name }}</p>
+  <button v-else @click="gate.ref.value?.login()">Sign In</button>
 </template>
 ```
 
@@ -659,7 +696,7 @@ let loading = $state(true);
 
 ```tsx
 import { createWcBindable } from "@wc-bindable/solid";
-import type { AuthValues } from "@csbc-dev/auth0";
+import type { Auth, AuthValues } from "@csbc-dev/auth0";
 
 function AuthGuard() {
   const [values, directive] = createWcBindable<AuthValues>();
@@ -671,7 +708,7 @@ function AuthGuard() {
         client-id="your-client-id" />
       <Show when={!values.loading} fallback={<p>Loading...</p>}>
         <Show when={values.authenticated}
-          fallback={<button>Sign In</button>}>
+          fallback={<button onClick={() => document.querySelector<Auth>("auth0-gate")?.login()}>Sign In</button>}>
           <p>Welcome, {values.user?.name}</p>
         </Show>
       </Show>
@@ -713,7 +750,8 @@ bootstrapAuth({
 - `token` is **JS-only** in local mode (`authEl.token` / `await authEl.getToken()`) and is intentionally absent from the bindable surface for security
 - `domain`, `client-id`, `trigger` are **input / command surface**
 - `trigger` is intentionally one-way: writing `true` executes login, reset emits completion
-- initialization happens once on `connectedCallback` — changing `domain` or `client-id` after connect does not re-initialize
+- initialization happens once, as soon as the element is connected and both `domain` and `client-id` are set — they may arrive after `connectedCallback`, e.g. from `<auth0-config>`. Changing them after that does not re-initialize. `null` and `undefined` written to a property remove the attribute
+- another user signing in on the same page (`popup`) is published as `authenticated` `false`, then `true`
 - redirect callback is automatically detected and processed during initialization
 - `<auth0-logout>` with explicit `target` resolves by ID only (no fallback); without `target`, it falls back to closest ancestor, then first-in-document
 - `popup` mode uses `loginWithPopup` — no redirect required, state syncs after popup closes. **Failure modes** (popup blocked by browser, user closes the popup without authenticating, popup times out) all surface the same way: `error` is set to the raw `loginWithPopup` rejection (typically a `PopupCancelledError`, `PopupTimeoutError`, or `Error("Unable to open a popup for loginWithPopup")`) and `loading` is cleared. The promise from `authEl.login()` does **not** reject — the contract is observable via `error` / `auth0-gate:error`. Inspect `error.message` / `error.error` if you need to branch on the specific cause
