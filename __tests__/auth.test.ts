@@ -2166,4 +2166,38 @@ describe("autoTrigger", () => {
       process.off("unhandledRejection", procHandler);
     }
   });
+
+  describe("values a binding writes", () => {
+    it("null and undefined remove the attribute instead of becoming text", () => {
+      const el = document.createElement("auth0-gate") as Auth;
+      for (const value of [undefined, null]) {
+        el.domain = "d.auth0.com";
+        el.domain = value as unknown as string;
+        expect(el.hasAttribute("domain")).toBe(false);
+        expect(el.domain).toBe("");
+      }
+    });
+
+    it('popup="false" opts out', () => {
+      const el = document.createElement("auth0-gate") as Auth;
+      el.setAttribute("popup", "false");
+      expect(el.popup).toBe(false);
+      el.setAttribute("popup", "");
+      expect(el.popup).toBe(true);
+    });
+
+    it('trigger = "false" starts no login', () => {
+      const el = document.createElement("auth0-gate") as Auth;
+      const login = vi.spyOn(el, "login").mockResolvedValue();
+      el.trigger = "false" as unknown as boolean;
+      expect(el.trigger).toBe(false);
+      expect(login).not.toHaveBeenCalled();
+    });
+
+    it("closeInfo and appState are null before there is anything to report", () => {
+      const el = document.createElement("auth0-gate") as Auth;
+      expect(el.closeInfo).toBeNull();
+      expect(el.appState).toBeNull();
+    });
+  });
 });

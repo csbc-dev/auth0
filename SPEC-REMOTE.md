@@ -137,7 +137,7 @@ export class AuthShell extends EventTarget {
 | `error`        | `AuthError \| null`     | Most recent error                              |
 | `connected`    | `boolean`               | WebSocket connection is open (transport layer ready) |
 
-> **Note**: In remote mode the element's `token` property (JS getter) returns `null` and `getToken()` throws. The token is held only within the browser and is sent on the wire only at the WebSocket handshake and during in-band `auth:refresh` (§3.4.1) — application-level frames never carry it, and application JS cannot read it through the element. This minimizes the risk of token leakage via framework state or XSS-readable properties. (In local mode `token` / `getToken()` remain reachable so applications can attach `Authorization: Bearer` headers; see `README-LOCAL.md`.)
+> **Note**: In remote mode the element's `token` property (JS getter) returns `null` and `getToken()` throws. The token is held only within the browser and is sent on the wire only at the WebSocket handshake and during in-band `auth:refresh` (§3.4.1) — application-level frames never carry it, and the element's own surface does not hand it out (the raw SDK client behind `authEl.client` does; see §9.0). This minimizes the risk of token leakage via framework state or XSS-readable properties. (In local mode `token` / `getToken()` remain reachable so applications can attach `Authorization: Bearer` headers; see `README-LOCAL.md`.)
 
 #### Semantics of `connected`
 
@@ -180,6 +180,9 @@ bind(proxy, (name, value) => {
 | `reconnect()`         | none                           | `Promise<ClientTransport>` | Refresh token and establish new connection     |
 | `refreshToken()`      | none                           | `Promise<void>`          | In-band refresh over the existing WebSocket     |
 | `getTokenExpiry()`    | none                           | `number \| null`         | Current token's `exp` in ms epoch (no token material exposed) |
+| `disconnect()`        | none                           | `void`                   | Close the WebSocket without logging out. Synchronous. `<auth0-gate>` calls it when it leaves the DOM and does not expose it |
+
+JS-only accessors, not part of `wcBindable`: `closeInfo` (§3.4.3), and `appState` — what `login({ appState })` was given, after the redirect callback returned it.
 
 ### 3.2 AuthShellOptions (initialize argument)
 
@@ -199,8 +202,8 @@ interface AuthShellOptions {
    *       a backend API,
    *   (b) `mode: "remote"` — the server's `verifyAuth0Token` enforces
    *       an `aud` match, so a missing audience makes
-   *       `AuthShell.connect()` throw synchronously (see §3.1 Note)
-   *       before the handshake is even attempted,
+   *       `AuthShell.connect()` reject before the handshake is even
+   *       attempted,
    *   (c) application code reads Auth0 RBAC `permissions` / `roles`
    *       claims from the access token.
    */
@@ -222,18 +225,17 @@ interface AuthShellOptions {
    *   wire only at the WebSocket handshake and during in-band
    *   `auth:refresh`. `.token` returns `null`, `getToken()` throws.
    *
-   * See the §3.1 Note for why `audience` is required in remote mode.
+   * See the note below for why `audience` is required in remote mode.
    */
   mode?: "local" | "remote";
 }
 ```
 
 > **Note**: In `mode: "remote"` the `audience` field is effectively
-> required. `AuthShell.connect()` / `reconnect()` throw synchronously
-> when it is missing, because the server's `verifyAuth0Token` rejects
-> the handshake on `aud` mismatch and we want the failure to surface at
-> the call site rather than via a later `1008 Unauthorized` close — see
-> §3.1 Note and `README-REMOTE.md` §State Surface (`audience`).
+> required. `AuthShell.connect()` / `reconnect()` reject when it is
+> missing, before anything is opened: the server would refuse the
+> handshake on `aud` mismatch, and a browser does not tell a page why a
+> handshake was refused (§3.4.3).
 
 ### 3.3 connect() Detailed Specification
 
@@ -449,7 +451,7 @@ transport.onMessage((msg) => {
 **When to wire `onTokenRefresh`:**
 
 - **Required** when the Core surfaces any token-derived claim as bindable state (e.g. `UserCore.permissions`, `roles`) and those claims can change across refreshes. Omitting the hook leaves the Core holding the claims from the initial token indefinitely, even though the server session has advanced.
-- **Not required** when the Core only depends on the identity (`sub`) and the server only uses the token for session expiry enforcement. Identity mismatch between refreshes is already rejected (`4403 Token subject mismatch`).
+- **Not required** when the Core only depends on the identity (`sub`, and `org_id` for Auth0 Organizations) and the server only uses the token for session expiry enforcement. A refresh with a token of another user or another organization is already rejected (`4403 Token subject mismatch` / `Token organization mismatch`): the Core was built for the first one.
 - For the reference `UserCore`, wire it as `(core, user) => core.updateUser(user)`. `updateUser` dispatches `auth0-gate-user:permissions-changed` / `roles-changed` / `user-changed` only when the corresponding field actually changed, so the client sees exactly the deltas the new token implies and nothing more. The `auth0-gate-user:` prefix separates UserCore's server-side events from `AuthCore`'s `auth0-gate:user-changed` (which carries the client-side ID-token profile).
 - **Async hooks are supported.** The handler may return `Promise<void>` (e.g. to consult an external authorization service before publishing new claims). The connection handler awaits it; commit only proceeds on resolve. A rejection rolls the refresh back exactly like a sync throw and is reported as `auth:refresh-failure`.
 
@@ -459,6 +461,8 @@ Do NOT use a fixed `setInterval`. The access token's `exp` claim is the authorit
 - Auth0 tenant-side changes to token lifetime — the schedule adapts automatically
 - Network stalls or suspended tabs — `setTimeout` fires when the tab resumes, and if `exp` has already passed, the refresh runs immediately
 
+Two lifetimes need care. A token that lives shorter than the margin would make the delay `0` after every refresh, so the margin shrinks with it. A token that lives longer than a timer can hold (2³¹−1 ms, about 24.8 days; Auth0 allows 30) would overflow `setTimeout` and fire at once, so the delay is capped.
+
 ```typescript
 /**
  * Schedule token refresh based on the access token's `exp` claim.
@@ -466,24 +470,26 @@ Do NOT use a fixed `setInterval`. The access token's `exp` claim is the authorit
  *
  * Failure handling follows the escalation ladder below rather than
  * dropping straight to logout on any error:
- *   1. `refreshToken()` fails → attempt `reconnect()` with exponential
- *      backoff (Strategy B, §3.4.2). Transient network issues, a
- *      restarted server, or a sleeping tab waking up mid-refresh are
+ *   1. `refreshToken()` fails → `recover()` with exponential backoff.
+ *      By default that is Strategy B (§3.4.2): `reconnect()`, then
+ *      attach the proxy to the new transport. Transient network issues,
+ *      a restarted server, or a sleeping tab waking up mid-refresh are
  *      all covered here.
- *   2. Reconnect attempts exhaust → `logout()`. At that point the
- *      session cannot be rescued — either the refresh token itself was
- *      revoked, the network is durably down, or the server is refusing
- *      connections; forcing the user back through the login flow is
- *      the only correct recovery.
+ *   2. Attempts exhaust → `logout()`. At that point the session cannot
+ *      be rescued — either the network is durably down, or the server is
+ *      refusing connections; forcing the user back through the login
+ *      flow is the only correct recovery.
  *
- * An auth error on refresh (`4401`-class server reject, refresh token
- * revoked) does NOT retry — reconnect would fail the same way. Treat
- * it as a terminal signal and go straight to logout.
+ * An auth error (the refresh token is dead, or the server refused the
+ * token or the identity) does NOT retry — it would fail the same way.
+ * Treat it as a terminal signal and go straight to logout.
  */
 function scheduleTokenRefresh(
   authShell: AuthShell,
   proxy: RemoteCoreProxy,
   options: {
+    /** Open a connection to replace the current one. Must reject when it cannot. */
+    recover?: () => Promise<void>;
     marginMs?: number;
     maxReconnectAttempts?: number;
     initialBackoffMs?: number;
@@ -496,6 +502,9 @@ function scheduleTokenRefresh(
   const initialBackoffMs     = options.initialBackoffMs ?? 1_000;
   const maxBackoffMs         = options.maxBackoffMs ?? 30_000;
   const isAuthError          = options.isAuthError ?? _defaultIsAuthError;
+  const recover              = options.recover ?? (async () => {
+    proxy.reconnect(await authShell.reconnect());
+  });
 
   let timerId: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
@@ -507,7 +516,7 @@ function scheduleTokenRefresh(
       scheduleNext();
     } catch (err) {
       if (isAuthError(err)) {
-        // Revoked refresh token, server 4401 on the new token, etc. —
+        // Revoked refresh token, a token or identity the server refused —
         // the session is done. No amount of reconnecting will fix it.
         await authShell.logout();
         return;
@@ -523,11 +532,9 @@ function scheduleTokenRefresh(
       await _sleep(backoff);
       if (disposed) return;
       try {
-        const transport = await authShell.reconnect();
-        proxy.reconnect(transport);
-        // reconnect() fetched a fresh token and server-side Core state
-        // was rebuilt from scratch (§3.4.2). Resume the exp-based
-        // schedule against the new token.
+        await recover();
+        // Server-side Core state was rebuilt from scratch (§3.4.2).
+        // Resume the exp-based schedule against the new token.
         scheduleNext();
         return;
       } catch (err) {
@@ -551,8 +558,9 @@ function scheduleTokenRefresh(
     const expiresAt = authShell.getTokenExpiry();
     if (expiresAt === null) return;
 
-    const delay = Math.max(0, expiresAt - Date.now() - marginMs);
-    timerId = setTimeout(refresh, delay);
+    const remaining = Math.max(0, expiresAt - Date.now());
+    const margin = Math.min(marginMs, remaining / 2);
+    timerId = setTimeout(refresh, Math.min(remaining - margin, 2_147_483_647));
   }
 
   scheduleNext();
@@ -568,25 +576,45 @@ function _sleep(ms: number): Promise<void> {
 }
 
 /**
- * Default classifier: treat Auth0 SDK `login_required` / `consent_required`
- * errors, server reject messages mentioning "invalid_token" / "revoked",
- * and explicit 4401/4403 close codes as terminal auth failures.
+ * Default classifier for what `connect()` / `reconnect()` /
+ * `refreshToken()` reject with (§3.4.3). Terminal are:
+ *
+ *   - `error`: the Auth0 SDK could not issue a token without the user;
+ *   - `code`: the server refused the new token or its identity;
+ *   - `closeCode` 4403: the same, seen as the close of the connection.
+ *
+ * `4401` is NOT among them: it says that the session expired before a
+ * refresh arrived (a laptop that slept), and a fresh token opens a new one.
  *
  * Applications with custom error shapes should pass their own
  * `isAuthError`. Anything not matched is treated as transient and
  * retried.
  */
 function _defaultIsAuthError(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  const e = err as { error?: string; code?: number; message?: string };
-  if (e.error === "login_required" || e.error === "consent_required") return true;
-  if (e.code === 4401 || e.code === 4403) return true;
-  const msg = typeof e.message === "string" ? e.message.toLowerCase() : "";
-  return msg.includes("invalid_token") || msg.includes("revoked");
+  const e = (err ?? {}) as { error?: unknown; code?: unknown; closeCode?: unknown };
+  return (
+    ["login_required", "consent_required", "interaction_required", "invalid_grant", "missing_refresh_token"]
+      .includes(e.error as string) ||
+    (typeof e.code === "string" && e.code.startsWith("AUTH0_GATE_TOKEN_")) ||
+    e.closeCode === 4403
+  );
 }
 ```
 
-The `proxy` argument is required because Strategy B needs `proxy.reconnect(newTransport)` to swap the proxy onto the rebuilt connection (§3.4.2). Callers using `<auth0-session>` can pass `session.proxy` once `session.ready` is true; the connection `reconnect()` opens in place of the session's stays owned by the session (§3.7), and the session's end closes it. Dispose the scheduler when the session ends.
+The `proxy` argument is required because Strategy B needs `proxy.reconnect(newTransport)` to swap the proxy onto the rebuilt connection (§3.4.2).
+
+**With `<auth0-session>`, recover through the session.** A session ends when its connection is lost, and `reconnect()` cannot bring it back: it opens a connection that belongs to its caller (§3.7). Pass `start()` instead, and stop the scheduler when the session element goes away:
+
+```typescript
+const stopRefresh = scheduleTokenRefresh(authEl, session.proxy, {
+  recover: async () => {
+    await session.start();
+    if (session.error) throw session.error;
+  },
+});
+```
+
+The scheduler only acts when a refresh is due. A connection lost in between is reported by the session's `error`; see "Recovering a lost session" in `README-REMOTE.md`.
 
 #### 3.4.2 Strategy B: WebSocket Reconnection (Fallback)
 
@@ -596,7 +624,7 @@ Close the old WebSocket and open a new one with a fresh token. Use `RemoteCorePr
 
 **What is NOT preserved:** Server-side Core state. The server constructs fresh Cores on the new connection. The proxy receives a new `sync` response, which may differ from the previous state. This means:
 - Upload progress resets to zero
-- In-flight async commands are rejected (transport closed)
+- In-flight async commands are rejected (transport closed), and so is every command called before `proxy.reconnect()`
 - UI may briefly show stale-then-updated values as the new sync arrives
 
 This makes Strategy B unsuitable during active operations. It is appropriate for:
@@ -651,7 +679,31 @@ async function handleDisconnect(authShell: AuthShell, proxy: RemoteCoreProxy) {
 }
 ```
 
-#### 3.4.3 Recommended Approach
+#### 3.4.3 Failure shapes
+
+What the three calls reject with, beyond `message`. At most one of the fields is set.
+
+| Field | Set when | Values |
+|-------|----------|--------|
+| `error` | the Auth0 SDK could not issue the token. `cause` is the SDK's own error | the OAuth / OIDC code: `login_required`, `invalid_grant`, `missing_refresh_token`, … |
+| `code` | the server refused an `auth:refresh` for a reason that will not go away | `AUTH0_GATE_TOKEN_REJECTED` (signature, issuer, audience, expiry), `AUTH0_GATE_TOKEN_SUBJECT_MISMATCH`, `AUTH0_GATE_TOKEN_ORGANIZATION_MISMATCH` |
+| `closeCode`, `closeReason` | the connection was closed while the call was running, or the handshake failed (`1006`) | see below |
+
+A refused refresh without a `code` (rate limit, one already in progress, a failed `onTokenRefresh`, an unreachable JWKS endpoint) is worth a retry.
+
+A browser does not tell a page why a WebSocket handshake failed. A token the server refuses at the handshake (HTTP 401) and an unreachable server both arrive as `closeCode: 1006`; the server's `onEvent` reports `auth:failure` for the former.
+
+How an open connection ended is available from `authShell.closeInfo` / `authEl.closeInfo` as `{ code, reason }`. It is `null` while a connection is open, after `logout()`, and after another user signed in.
+
+| Close code | Meaning | What to do |
+|------------|---------|------------|
+| `4401` | The session expired before a refresh arrived | Connect again with a fresh token |
+| `4403` | The refreshed token belongs to another user or organization | Sign in again |
+| `1008` | The token was refused after the upgrade. Only servers that call `handleConnection()` without `preVerifiedUser` | Sign in again |
+| `1011` | `createCores` failed on the server | Look at the server's log; retrying rarely helps |
+| `1006`, `1012`, … | Network failure, server restart | Connect again |
+
+#### 3.4.4 Recommended Approach
 
 Use **in-band refresh** (Strategy A) for routine token renewal. Reserve **WebSocket reconnection** (Strategy B) for recovery from unexpected disconnections. This hybrid gives full state continuity during normal operation while still handling network failures gracefully.
 
@@ -681,7 +733,7 @@ export class Auth extends HTMLElement {
 | Attribute     | Description                            | Example                        |
 |---------------|----------------------------------------|--------------------------------|
 | `remote-url`  | WebSocket URL of the Core server. **Setting this does NOT make `<auth0-gate>` auto-connect** — it only provides the default URL used by `connect()` / `<auth0-session>`. See §3.7. For mode inference, only a **non-empty** value implies `mode="remote"`; `remote-url=""` is treated as unset so a transient empty binding does not flip the element into a broken remote state (use explicit `mode="remote"` to override). | `wss://api.example.com/CSBC` |
-| `mode`        | Deployment mode. Accepts `"local"` or `"remote"`; default is `"local"`. In `"remote"` mode both `audience` and `remote-url` are effectively required — `AuthShell.connect()` / `reconnect()` throw synchronously when `audience` is missing (§3.1 Note, §3.2), and the default connect URL is taken from `remote-url`. An empty `remote-url` attribute is treated as unset for mode inference; set `mode="remote"` explicitly to override. | `local` / `remote` |
+| `mode`        | Deployment mode. Accepts `"local"` or `"remote"`; default is `"local"`. In `"remote"` mode both `audience` and `remote-url` are effectively required — `AuthShell.connect()` / `reconnect()` reject when `audience` is missing (§3.2), and the default connect URL is taken from `remote-url`. An empty `remote-url` attribute is treated as unset for mode inference; set `mode="remote"` explicitly to override. | `local` / `remote` |
 
 ### 3.7 Connection Ownership (mutual exclusion)
 
@@ -709,16 +761,18 @@ const transport = await auth.connect();
 const proxy = createRemoteCoreProxy(AppCore.wcBindable, transport);
 ```
 
-The application owns the transport and the proxy. No session element is mounted. The connection stays open until the application calls `logout()`, `<auth0-gate>` leaves the DOM, or the server closes it.
+The application owns the transport and the proxy. No session element is mounted. The connection stays open until the application calls `logout()`, `<auth0-gate>` leaves the DOM, the server closes it, or another user signs in through a popup. After the last two the application connects again itself.
 
-**Why they must not be combined.** `AuthShell.connect()` unconditionally calls `_closeWebSocket()` at its start (so a failed handshake cannot leak a previous socket). This means a second `connect()` call from the application closes the WebSocket that `<auth0-session>` just opened, leaving the session's `RemoteCoreProxy` bound to a transport that will never deliver another frame. The session keeps `ready=true` but property updates silently stop. There is no way for the session element to "take over" a transport it did not create. **Pick one pattern per `<auth0-gate>` instance.**
+**Why they must not be combined.** `AuthShell.connect()` closes the current WebSocket before it opens the new one, once it holds a token (so a failed handshake cannot leak a previous socket; a token that cannot be obtained leaves the current connection alone). This means a second `connect()` call from the application closes the WebSocket that `<auth0-session>` just opened, leaving the session's `RemoteCoreProxy` bound to a transport that will never deliver another frame. The session keeps `ready=true` but property updates silently stop. There is no way for the session element to "take over" a transport it did not create. **Pick one pattern per `<auth0-gate>` instance.**
 
 **Enforcement.** `<auth0-session>` fails fast: if `authEl.connected === true` at the point where the session would have called `connect()` itself, the session sets `error` to a message describing the conflict and does not build a proxy. This surfaces the mistake immediately instead of producing a silently-dead session.
 
 **Connection lifetime (Pattern A).** The session owns exactly the connection it obtained from `authEl.connect()` and gives it back to `<auth0-gate>` — the WebSocket is closed with `1000` and `connected` returns to `false` — when the session ends:
 
 - `authenticated` turns `false` (on `logout()` the gate has already closed the connection, so the release finds nothing to close and no second `connected-changed` is emitted);
-- the transport is lost (the gate has already dropped it);
+- the transport is lost (the gate has already dropped it). The session then sets `error`, with the close code in `error.closeCode` (§3.4.3), and stays idle until `start()`: whether and how often to reconnect is the application's decision;
+- the server does not answer the initial sync within 30 seconds. This too sets `error`;
+- another user, or the same user in another Auth0 organization, signs in on the same page (`loginWithPopup`). `authenticated` goes `false` and then `true`; the gate closes the previous user's connection on the `false`, whoever opened it, and the session connects again on the `true`;
 - the `<auth0-session>` element is removed from the DOM, including a remount or a move within it;
 - `start()` restarts the session;
 - setting the session up fails after the handshake (proxy construction, `bind()`'s initial sync, or a command forwarder that cannot be installed).
@@ -727,7 +781,7 @@ A handshake in flight when the session ends cannot be cancelled; its connection 
 
 **Replacement by `reconnect()` (Strategy B).** A `reconnect()` (§3.4.2) continues the connection it replaces: when the application replaces the session's connection — typically followed by re-attaching `session.proxy` to the returned transport (§3.4.1) — the replacement is the session's connection from then on, through any number of further `reconnect()` calls. `session.transport` returns the latest replacement, and the session's end releases it exactly as listed above. When the session ends while such a `reconnect()` is in flight, the release cannot cancel it either: `connected` turns `false` at once (during the token fetch the session's socket is closed right away; during the handshake `reconnect()` has already closed it), the replacement is closed with `1000` as soon as it opens — or never opened, if the token fetch was still pending — and that `reconnect()` rejects with `superseded by the release of the connection it was replacing`. A run started meanwhile waits for it, as above. A `reconnect()` that starts when the gate has no live connection replaces nothing and opens a connection of its caller's.
 
-The release is identity-checked inside the package: it closes the connection only while it — or its latest `reconnect()` replacement — is still the gate's live one. It therefore never touches a connection the session did not open — Pattern B's, a take-over `connect()`, or a `reconnect()` of either — and it does not cancel another caller's in-flight handshake the way `disconnect()` does. Such a connection stays until `logout()` or until `<auth0-gate>` leaves the DOM; the session's next `connect()` reports the ownership conflict meanwhile.
+The release is identity-checked inside the package: it closes the connection only while it — or its latest `reconnect()` replacement — is still the gate's live one. It therefore never touches a connection the session did not open — Pattern B's, a take-over `connect()`, or a `reconnect()` of either — and it does not cancel another caller's in-flight handshake the way `disconnect()` does. Such a connection stays until `logout()`, until another user signs in, or until `<auth0-gate>` leaves the DOM; the session's next `connect()` reports the ownership conflict meanwhile.
 
 ---
 
@@ -762,7 +816,12 @@ interface AuthenticatedConnectionOptions {
    * already emits `roles` under the non-namespaced key.
    */
   rolesClaim?: string;
-  /** Core factory — generates Core(s) from verified user context */
+  /**
+   * Core factory — generates the Core from the verified user context.
+   * Synchronous. A throw, a Promise, or anything that is not an
+   * EventTarget closes the connection with `1011` and is reported as
+   * `core:failure`.
+   */
   createCores: (user: UserContext) => EventTarget;
   /**
    * Propagate a refreshed UserContext into the Core(s) after an
@@ -772,11 +831,19 @@ interface AuthenticatedConnectionOptions {
    * keeps serving the initial token's claims.
    *
    * For the reference `UserCore`, pass `(core, user) => core.updateUser(user)`.
-   * Invoked before session expiry is advanced; if it throws, the
-   * refresh is rejected and no session state is committed.
+   * Invoked after the session expiry has been advanced (§3.4.1); if it
+   * throws, the refresh is rejected and the previous expiry restored.
    */
   onTokenRefresh?: (core: EventTarget, user: UserContext) => void | Promise<void>;
-  /** Allowed Origin list (CSRF prevention) */
+  /**
+   * Runs once when a connection ends, however it ends. Release here what
+   * the Core holds on to (subscriptions, timers, provider handles).
+   */
+  onConnectionClose?: (core: EventTarget, user: UserContext) => void | Promise<void>;
+  /**
+   * Allowed Origin list (CSRF prevention). Left out, every origin is
+   * accepted; an empty array is refused at startup.
+   */
   allowedOrigins?: string[];
   /** RemoteShellProxy options */
   proxyOptions?: RemoteShellProxyOptions;
@@ -795,12 +862,14 @@ interface AuthenticatedConnectionOptions {
    * `minRefreshIntervalMs` of the previous successful one is rejected
    * with `auth:refresh-failure` BEFORE token verification or
    * `onTokenRefresh` runs. Defends against clients that loop on
-   * refresh, which would otherwise pin CPU on JWKS/signature work.
+   * refresh by mistake. Failed refreshes do not count.
    * Set to `0` to disable. Default: `5000` (5 seconds).
    */
   minRefreshIntervalMs?: number;
 }
 ```
+
+`createAuthenticatedWSS()` takes these in addition: `port` or `server`, `onEvent`, `sessionGraceMs`, `expParseFailurePolicy`, `heartbeatMs` and `exposeAuthConfig`. `README-REMOTE.md` ("Server Side") describes them.
 
 ### 4.2 Token Verification Flow
 
@@ -808,7 +877,7 @@ interface AuthenticatedConnectionOptions {
 WebSocket connection request
     │
     ▼
-Origin check ──failure──► socket.close(1008, "Forbidden origin")
+Origin check ──failure──► HTTP 403, no upgrade
     │
     │ success
     ▼
@@ -816,7 +885,7 @@ Extract token from Sec-WebSocket-Protocol
     │
     │ Parse "auth0-gate.bearer.{JWT}"
     ▼
-JWT verification (jose)
+JWT verification (jose) ──failure──► HTTP 401, no upgrade
     │
     │  - JWKS endpoint: https://{domain}/.well-known/jwks.json
     │  - issuer:   https://{domain}/
@@ -849,7 +918,10 @@ Build UserContext
     │  // `roles.includes("admin")` substring-match and silently
     │  // grant admin access.
     ▼
-Invoke Core factory
+HTTP 101 — the client's `open` event
+    │
+    ▼
+Invoke Core factory ──failure──► socket.close(1011, "Session setup failed")
     │
     │  createCores(userContext) → EventTarget (AppCore)
     ▼
@@ -859,6 +931,8 @@ Construct RemoteShellProxy
     ▼
 Connection established
 ```
+
+`createAuthenticatedWSS()` verifies before the upgrade, so the client's `open` means that the server accepted the token. `handleConnection()` called without `preVerifiedUser` can only verify after it: the client sees `open` first, and a refused token as a close with `1008`.
 
 ### 4.3 UserContext Type
 
@@ -890,8 +964,10 @@ interface UserContext {
 Helper to simplify WebSocket server construction. Returns a promise that
 resolves to a `ws.WebSocketServer` — the underlying `ws` package is
 imported lazily inside the helper, so the return value is asynchronous.
-The `port` is passed in `options`; the returned `WebSocketServer` is
-already bound by `ws` (no separate `.listen()` step).
+The `port` is passed in `options`; the returned `WebSocketServer` starts
+listening by itself (no separate `.listen()` step). A port that cannot be
+bound is not a rejection: it arrives as the server's `error` event, so
+attach a listener right after the `await`.
 
 ```typescript
 import { createAuthenticatedWSS } from "@csbc-dev/auth0/server";
@@ -907,24 +983,40 @@ const wss = await createAuthenticatedWSS({
 
 #### `verifyAuth0Token(token, options): Promise<UserContext>`
 
-Utility for token verification only. Use when integrating with an existing WebSocket server.
+Utility for token verification only. Verify before you accept the upgrade; `handleConnection()` takes the result as `preVerifiedUser`.
+
+#### `handleConnection(socket, protocolHeader, options): Promise<RemoteShellProxy>`
+
+What `createAuthenticatedWSS()` runs per connection, for a WebSocket server of your own:
 
 ```typescript
-import { verifyAuth0Token } from "@csbc-dev/auth0/server";
+import { extractTokenFromProtocol, handleConnection, verifyAuth0Token } from "@csbc-dev/auth0/server";
 
-wss.on("connection", async (socket, req) => {
+const auth = { auth0Domain: "your-tenant.auth0.com", auth0Audience: "https://api.example.com" };
+
+httpServer.on("upgrade", async (req, socket, head) => {
+  const protocol = req.headers["sec-websocket-protocol"];
+  let preVerifiedUser;
   try {
-    const token = extractTokenFromProtocol(req.headers["sec-websocket-protocol"]);
-    const user = await verifyAuth0Token(token, {
-      domain: "your-tenant.auth0.com",
-      audience: "https://api.example.com",
+    preVerifiedUser = await verifyAuth0Token(extractTokenFromProtocol(protocol), {
+      domain: auth.auth0Domain,
+      audience: auth.auth0Audience,
     });
-    // Build Cores...
   } catch {
-    socket.close(1008, "Unauthorized");
+    socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
+    return;
   }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    handleConnection(ws, protocol, {
+      ...auth,
+      preVerifiedUser,
+      createCores: (user) => new AppCore(user),
+    }).catch(() => ws.close(1011, "Session setup failed"));
+  });
 });
 ```
+
+Do not `await` anything between the upgrade and `handleConnection()`: the client sends its `sync` as soon as the socket is open, and a socket without a listener drops it. (`handleConnection()` itself keeps the messages that arrive while it verifies.)
 
 #### `extractTokenFromProtocol(protocolHeader: string | string[] | undefined): string`
 
@@ -1035,12 +1127,12 @@ export class UserCore extends EventTarget {
   }
 }
 
-/** Order-insensitive set equality on string arrays. */
+/** Order-insensitive equality on string arrays, duplicates included. */
 function _sameStringSet(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;
-  const seen = new Set(a);
-  for (const v of b) if (!seen.has(v)) return false;
-  return true;
+  const sortedA = [...a].sort();
+  const sortedB = [...b].sort();
+  return sortedA.every((v, i) => v === sortedB[i]);
 }
 ```
 
@@ -1095,7 +1187,7 @@ export class AppCore extends EventTarget {
 
 Authorization in the remote CSBC architecture operates at two levels: **declarative** (metadata-driven, enforced before the command reaches the Core) and **imperative** (hand-written logic inside the Core method). Both are needed; neither alone is sufficient.
 
-#### 5.3.1 Declarative Authorization (Middleware Layer)
+#### 5.3.1 Declarative Authorization (Before the Core)
 
 Simple permission gates — "this command requires permission X" — are pure metadata. Repeating them as `if (!user.permissions.includes(...))` in every method is error-prone boilerplate. Instead, declare the required permission in the `wcBindable.commands` metadata:
 
@@ -1113,52 +1205,26 @@ static wcBindable: IWcBindable = {
 };
 ```
 
-An authorization middleware layer intercepts `cmd` messages **before** they reach `RemoteShellProxy` and checks the declared permission against the session's `UserContext.permissions`. If the check fails, the middleware sends a `throw` response immediately — the Core method is never invoked.
+`handleConnection()` — and with it `createAuthenticatedWSS()` — intercepts `cmd` messages **before** they reach `RemoteShellProxy` and checks the declared permission against the session's `UserContext.permissions`. If the check fails, it sends a `throw` response immediately and the Core method is never invoked:
 
-```typescript
-// Conceptual middleware (wraps the transport's onMessage)
-function withAuthorizationGuard(
-  transport: ServerTransport,
-  declaration: IWcBindable,
-  user: UserContext,
-): ServerTransport {
-  const commandMap = new Map(
-    (declaration.commands ?? []).map((c) => [c.name, c]),
-  );
-
-  const original = transport.onMessage.bind(transport);
-  transport.onMessage = (handler) => {
-    original((msg) => {
-      if (msg.type === "cmd") {
-        const cmd = commandMap.get(msg.name);
-        const required = cmd?.requiresPermission;
-        if (required && !user.permissions.includes(required)) {
-          transport.send({
-            type: "throw",
-            id: msg.id,
-            error: {
-              name: "ForbiddenError",
-              message: `Missing permission: ${required}`,
-            },
-          });
-          return; // Block — never reaches the Core
-        }
-      }
-      handler(msg);
-    });
-  };
-
-  return transport;
-}
+```json
+{ "type": "throw", "id": "…", "error": { "name": "ForbiddenError", "message": "Missing permission: storage:delete", "code": "AUTH0_GATE_FORBIDDEN" } }
 ```
+
+Rules:
+
+- The check uses the user of the **latest accepted token**. A permission that was taken away stops working with the next successful `auth:refresh`, whether or not `onTokenRefresh` is wired.
+- It is always on. There is no option to enable, and a Core without `requiresPermission` declarations is not affected.
+- `requiresPermission` MUST be a non-empty string. Anything else fails the connection (`1011`, `core:failure`) instead of leaving the command open.
+- It covers commands. Writable `inputs` have no declarative check; validate them in the Core, or do not declare any.
+- It applies to Cores served through this package. A Core wrapped in a `RemoteShellProxy` by hand is **not** protected by its declaration: the field means nothing to `@wc-bindable/remote`.
 
 **Benefits:**
 - Single point of enforcement — no boilerplate in Core methods
 - Impossible to forget — if the metadata says `requiresPermission`, it is enforced
 - Auditable — scan `wcBindable.commands` to see the entire permission surface
-- Testable — middleware is unit-testable independently of Core logic
 
-> **Protocol impact:** `requiresPermission` is an extension field on `IWcBindableCommand`. It is optional and ignored by vanilla `RemoteShellProxy`. This means the middleware is an **opt-in layer** provided by `auth0-gate/server`, not a breaking change to `@wc-bindable/remote`. If `@wc-bindable/remote` later adopts a built-in authorization hook, this middleware can be retired.
+> **Protocol impact:** `requiresPermission` is an extension field on this package's `IWcBindableCommand`. It is optional and ignored by vanilla `RemoteShellProxy`, so it is not a breaking change to `@wc-bindable/remote`. If `@wc-bindable/remote` later adopts a built-in authorization hook, this check can move there.
 
 #### 5.3.2 Imperative Authorization (Inside the Core)
 
@@ -1185,9 +1251,9 @@ async deleteObject(key: string): Promise<void> {
 
 | Check type | Where | Example | Mechanism |
 |------------|-------|---------|-----------|
-| Simple permission gate | Middleware (before Core) | "requires storage:upload" | `requiresPermission` in wcBindable metadata |
+| Simple permission gate | `handleConnection()` (before the Core) | "requires storage:upload" | `requiresPermission` in wcBindable metadata |
 | Resource-level ownership | Core method | "owner === user.sub" | Imperative `if` + `throw` |
-| Quota / rate limit | Core method or middleware | "upload count < plan limit" | Imperative or custom middleware |
+| Quota / rate limit | Core method | "upload count < plan limit" | Imperative |
 | Role-based | Either | "requires admin role" | `requiresRole` metadata (future) or imperative |
 
 The declarative layer handles the common case (80%+). The imperative layer handles the rest. Neither replaces the other.
@@ -1251,9 +1317,10 @@ The declarative layer handles the common case (80%+). The imperative layer handl
 2. Server side
    └─ Connection handler intercepts "auth:refresh" command
    └─ Verify new token via JWKS
+   └─ Same user, same organization? Otherwise respond failure, close 4403
+   └─ Advance session expiry
    └─ If onTokenRefresh is wired: propagate refreshed claims into Core(s)
-      (throw here → respond failure, do NOT advance session expiry)
-   └─ Update session expiry
+      (throw here → restore the previous expiry, respond failure)
    └─ Return success
 
 3. Result
@@ -1282,7 +1349,10 @@ The declarative layer handles the common case (80%+). The imperative layer handl
    └─ bind() subscriptions survive, but property values may change
 
 4. Server side
-   └─ Old RemoteShellProxy was already disposed (connection lost)
+   └─ Old RemoteShellProxy was already disposed, if the server noticed the
+      loss. A client that vanished without closing is noticed at the next
+      heartbeat (`heartbeatMs`), or else when its token expires; until
+      then both Cores exist
    └─ New connection → new token verification → new Cores
    └─ Core state starts fresh (stateless)
 
@@ -1296,7 +1366,7 @@ The declarative layer handles the common case (80%+). The imperative layer handl
 ```
 1. AuthShell.logout()
    └─ Close WebSocket
-      └─ Server side: RemoteShellProxy disposed, Core becomes GC eligible
+      └─ Server side: RemoteShellProxy disposed, onConnectionClose(core) runs
    └─ Call Auth0 SPA SDK logout()
       └─ Auth0-side session also cleared
    └─ Emit authenticated=false, connected=false
@@ -1381,6 +1451,8 @@ export interface AuthenticatedConnectionOptions {
   /** Propagate refreshed claims into the Core after `auth:refresh`.
    *  Required when claims the Core exposes can change across refreshes. */
   onTokenRefresh?: (core: EventTarget, user: UserContext) => void | Promise<void>;
+  /** Runs once when a connection ends. See §4.1. */
+  onConnectionClose?: (core: EventTarget, user: UserContext) => void | Promise<void>;
   proxyOptions?: import("@wc-bindable/remote").RemoteShellProxyOptions;
   /** Maximum WebSocket message size in bytes. Forwarded to
    *  `new WebSocketServer({ maxPayload })`. Defaults to 256 KiB
@@ -1469,7 +1541,8 @@ export type {
 
 ```typescript
 // Helpers
-export { createAuthenticatedWSS } from "./createAuthenticatedWSS.js";
+export { createAuthenticatedWSS, handleConnection } from "./createAuthenticatedWSS.js";
+export { createAuthConfigHandler } from "./createAuthConfigHandler.js";
 export { verifyAuth0Token } from "./verifyAuth0Token.js";
 export { extractTokenFromProtocol } from "./extractTokenFromProtocol.js";
 
@@ -1518,7 +1591,7 @@ The phrase "minimize leakage risk" in §9.1 means exactly this: **minimize**, no
 | Item                                     | Measure                                                                  |
 |------------------------------------------|--------------------------------------------------------------------------|
 | Minimize token leakage risk              | Token held only inside Shell internals; not exposed as a public property |
-| WebSocket Origin check                   | Validate `Origin` header server-side; reject anything outside allowedOrigins |
+| WebSocket Origin check                   | Set `allowedOrigins`; the server then refuses every other origin, and a request without one. Left out, any origin is accepted |
 | Prevent access token / ID token confusion| Always specify `audience`; use only API access tokens                    |
 | JWT signature verification               | Retrieve public keys from JWKS endpoint; verify RS256 signature          |
 | Token expiration checks                  | Always verify `exp`, `iat`, `nbf` claims                                |
@@ -1780,7 +1853,6 @@ function App() {
         client-id="your-client-id"
         audience="https://api.example.com"
         remote-url="wss://api.example.com/CSBC"
-        use-refresh-tokens
       />
       {view}
     </>
@@ -2036,7 +2108,7 @@ packages/auth0/src/
 
 | Item                          | Options                                              | Recommended            |
 |-------------------------------|------------------------------------------------------|------------------------|
-| Declarative authorization     | `auth0-gate/server` middleware (§5.3.1) / native `RemoteShellProxy` hook | Middleware in `auth0-gate/server` (initial); propose `onBeforeCommand` hook upstream to `@wc-bindable/remote` later |
+| Declarative authorization     | `handleConnection()` (§5.3.1, shipped) / native `RemoteShellProxy` hook | Propose `onBeforeCommand` hook upstream to `@wc-bindable/remote` later |
 | `requiresRole` metadata       | Extend `IWcBindableCommand` with `requiresRole: string` | Future — after `requiresPermission` is validated in practice |
 
 ### 15.4 Multi-Tab & Concurrency
@@ -2050,13 +2122,13 @@ packages/auth0/src/
 
 | Item                          | Description                                          | Considerations         |
 |-------------------------------|------------------------------------------------------|------------------------|
-| Server-initiated logout       | An admin force-revokes a user's session (e.g., via Auth0 Dashboard or Management API). The server needs to notify the client. | Options: (1) Close the WebSocket with a specific close code (e.g., `4401`). The client's `connected=false` handler checks the code and triggers `logout()`. (2) Send a custom `update` message (e.g., `{ type: "update", name: "auth:revoked", value: true }`) and let the client react. (3) Rely on in-band refresh failure — the next `auth:refresh` will fail because the token was revoked. Recommendation: (1) is cleanest. Define `4401` as the "session revoked" close code in this spec. |
-| Server-side token expiry enforcement | If in-band refresh is late (client timer drift, suspended tab), the server holds a stale session. | Server should track `session.expiresAt` and close the WebSocket (code `4401`) if no refresh arrives within `exp + graceMs`. Grace period: 60 seconds. |
+| Server-initiated logout       | An admin force-revokes a user's session (e.g., via Auth0 Dashboard or Management API). The server needs to notify the client. | Options: (1) Close the WebSocket with a specific close code (e.g., `4401`). The client's `connected=false` handler checks the code and triggers `logout()`. (2) Send a custom `update` message (e.g., `{ type: "update", name: "auth:revoked", value: true }`) and let the client react. (3) Rely on in-band refresh failure — the next `auth:refresh` will fail because the token was revoked. Recommendation: (1) is cleanest. Close with `4403`: clients read it as "sign in again", while `4401` means that the session merely expired and makes them reconnect (§3.4.3). `createAuthenticatedWSS()` offers no way to find the connection of a given user yet; use `handleConnection()` and keep the sockets yourself. |
+| Server-side token expiry enforcement | If in-band refresh is late (client timer drift, suspended tab), the server holds a stale session. | Shipped: the server closes the WebSocket (code `4401`) if no refresh arrives within `exp + sessionGraceMs` (default 60 seconds). |
 
 ### 15.6 Operational Concerns
 
 | Item                          | Description                                          | Considerations         |
 |-------------------------------|------------------------------------------------------|------------------------|
-| Connection rate limiting      | After login, the client immediately attempts `connect()`. A malicious or buggy client could flood the server with connection attempts. | Apply rate limiting at the WebSocket server level: per-IP connection rate, per-token connection rate. `createAuthenticatedWSS` should accept an optional `rateLimiter` hook. In production, this is typically handled by the reverse proxy (nginx `limit_req`, Cloudflare rate rules) rather than application code. |
-| Observability hooks           | Authentication failures, token verification errors, and connection lifecycle events need to be observable for monitoring and alerting. | `createAuthenticatedWSS` and `handleConnection` should accept an optional `onEvent` callback: `onEvent(event: { type: "auth:success" \| "auth:failure" \| "auth:refresh" \| "connection:open" \| "connection:close"; user?: UserContext; error?: Error; })`. This allows integration with any logging/metrics system (OpenTelemetry, Datadog, CloudWatch, console) without coupling to a specific provider. |
+| Connection rate limiting      | After login, the client immediately attempts `connect()`. A malicious or buggy client could flood the server with connection attempts. | Apply rate limiting at the WebSocket server level: per-IP connection rate, per-token connection rate. `createAuthenticatedWSS` has no hook for it. In production, this is typically handled by the reverse proxy (nginx `limit_req`, Cloudflare rate rules) rather than application code. |
+| Observability hooks           | Authentication failures, token verification errors, and connection lifecycle events need to be observable for monitoring and alerting. | Shipped as `onEvent` on `createAuthenticatedWSS` and `handleConnection`; `README-REMOTE.md` lists the event types. |
 | Health check endpoint         | Load balancers need a way to verify the server is healthy without authenticating. | Reserve a subprotocol `auth0-gate.healthcheck` that the server responds to with an immediate close (code 1000). Alternatively, expose a separate HTTP `/health` endpoint alongside the WebSocket server. Recommendation: HTTP `/health` is simpler and more conventional. |

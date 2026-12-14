@@ -1,16 +1,44 @@
 import { RemoteShellProxy, WebSocketServerTransport } from "@wc-bindable/remote";
-import type { ServerTransport } from "@wc-bindable/remote";
+import type { ClientMessage, ServerTransport } from "@wc-bindable/remote";
 import { verifyAuth0Token } from "./verifyAuth0Token.js";
 import { extractTokenFromProtocol } from "./extractTokenFromProtocol.js";
 import { createAuthConfigHandler } from "./createAuthConfigHandler.js";
 import { base64UrlDecode, parseJwtPayload } from "../jwtPayload.js";
 import { PROTOCOL_PREFIX } from "../protocolPrefix.js";
 import { ERROR_PREFIX } from "../raiseError.js";
+import {
+  assertAllowedOrigins,
+  assertDuration,
+  assertExpParseFailurePolicy,
+  assertMaxPayload,
+  MAX_TIMER_MS,
+} from "./validateOptions.js";
 import type {
   AuthenticatedConnectionOptions,
   ExposeAuthConfigOptions,
+  IWcBindable,
   UserContext,
 } from "../types.js";
+
+/**
+ * `error.code` of the refusals this package sends to the client. A client
+ * reads the first three as "this identity or token will not do, sign in
+ * again"; every other refused refresh is worth a retry.
+ */
+const CODE_SUBJECT_MISMATCH = "AUTH0_GATE_TOKEN_SUBJECT_MISMATCH";
+const CODE_ORGANIZATION_MISMATCH = "AUTH0_GATE_TOKEN_ORGANIZATION_MISMATCH";
+const CODE_TOKEN_REJECTED = "AUTH0_GATE_TOKEN_REJECTED";
+const CODE_FORBIDDEN = "AUTH0_GATE_FORBIDDEN";
+
+/**
+ * Messages kept while a token is being verified after the upgrade. A client
+ * sends one `sync` and waits for the answer; more than a few before that is
+ * not a client of this package.
+ */
+const MAX_EARLY_MESSAGES = 16;
+
+/** Wraps a failure of the application's own `createCores` — not an auth failure. */
+class SessionSetupError extends Error {}
 
 /**
  * WebSocket-like interface accepted by `WebSocketServerTransport`.
@@ -45,6 +73,11 @@ interface WebSocketLike {
  *     original `exp + sessionGraceMs`.
  *
  * See `HandleConnectionOptions.expParseFailurePolicy` for the knob.
+ *
+ * `core:failure` fires when the application's own part of a connection
+ * fails: `createCores` threw or returned something that cannot be served
+ * (the connection is closed with `1011`, and `connection:close` follows),
+ * or `onConnectionClose` threw.
  */
 export interface AuthEvent {
   type:
@@ -54,7 +87,8 @@ export interface AuthEvent {
     | "auth:refresh-failure"
     | "auth:exp-parse-failure"
     | "connection:open"
-    | "connection:close";
+    | "connection:close"
+    | "core:failure";
   user?: UserContext;
   error?: Error;
 }
@@ -73,7 +107,16 @@ export interface HandleConnectionOptions {
   rolesClaim?: string;
   createCores: (user: UserContext) => EventTarget;
   proxyOptions?: AuthenticatedConnectionOptions["proxyOptions"];
-  /** Observability hook — called for auth and connection lifecycle events. */
+  /** See {@link AuthenticatedConnectionOptions.onConnectionClose}. */
+  onConnectionClose?: AuthenticatedConnectionOptions["onConnectionClose"];
+  /**
+   * Observability hook — called for auth and connection lifecycle events.
+   *
+   * A hook that throws, or returns a promise that rejects, is reported with
+   * `console.error` and otherwise ignored. It runs for connections that have
+   * not authenticated yet, so letting its failure through would let anybody
+   * who can reach the port take the process down.
+   */
   onEvent?: (event: AuthEvent) => void;
   /**
    * Called after `auth:refresh` re-verifies a new token, before the
@@ -176,6 +219,56 @@ export function _normalizeError(err: unknown): Error {
   return err instanceof Error ? err : new Error(String(err));
 }
 
+/** Wrap `onEvent` so that its failures stay its own (see its JSDoc). */
+function _safeObserver(onEvent: ((event: AuthEvent) => void) | undefined): (event: AuthEvent) => void {
+  return (event) => {
+    const report = (err: unknown): void => {
+      console.error(`${ERROR_PREFIX} onEvent failed for "${event.type}":`, err);
+    };
+    try {
+      const result = onEvent?.(event) as unknown;
+      if (_isThenable(result)) result.then(undefined, report);
+    } catch (err) {
+      report(err);
+    }
+  };
+}
+
+function _isThenable(value: unknown): value is PromiseLike<unknown> {
+  return typeof (value as { then?: unknown } | null | undefined)?.then === "function";
+}
+
+/**
+ * Whether a failed verification is about the token itself, as opposed to a
+ * JWKS endpoint that could not be reached. Only the former is final.
+ */
+function _isTokenRejection(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null | undefined)?.code;
+  return typeof code === "string" && (/^ERR_(JWT|JWS)_/.test(code) || code === "ERR_JWKS_NO_MATCHING_KEY");
+}
+
+/**
+ * Commands that declare `requiresPermission` (SPEC-REMOTE §5.3.1).
+ *
+ * A declaration that names no usable permission is refused instead of
+ * skipped: the author meant to protect the command.
+ */
+function _requiredPermissions(core: EventTarget): Map<string, string> {
+  const declaration = (core.constructor as { wcBindable?: IWcBindable }).wcBindable;
+  const required = new Map<string, string>();
+  for (const command of declaration?.commands ?? []) {
+    const permission: unknown = command.requiresPermission;
+    if (permission === undefined) continue;
+    if (typeof permission !== "string" || permission === "") {
+      throw new Error(
+        `${ERROR_PREFIX} command "${command.name}": \`requiresPermission\` must be a non-empty string.`,
+      );
+    }
+    required.set(command.name, permission);
+  }
+  return required;
+}
+
 /**
  * Low-level primitive: verify the token from the protocol header,
  * construct the Core, and wrap it in a `RemoteShellProxy`.
@@ -193,8 +286,11 @@ export async function handleConnection(
   protocolHeader: string | string[] | undefined,
   options: HandleConnectionOptions,
 ): Promise<RemoteShellProxy> {
+  assertDuration("sessionGraceMs", options.sessionGraceMs);
+  assertDuration("minRefreshIntervalMs", options.minRefreshIntervalMs);
+  assertExpParseFailurePolicy(options.expParseFailurePolicy);
+  const onEvent = _safeObserver(options.onEvent);
   const {
-    onEvent,
     sessionGraceMs = 60_000,
     expParseFailurePolicy = "allow",
     preVerifiedUser,
@@ -202,6 +298,21 @@ export async function handleConnection(
   } = options;
 
   const token = extractTokenFromProtocol(protocolHeader);
+
+  // Listen to the socket from the start. Without `preVerifiedUser` the
+  // token is verified below while the connection is already open: the
+  // client has sent its `sync` by then, and may have left again.
+  // Attaching only after the verification lost that `sync` whenever the
+  // JWKS had to be fetched first, and the client waited for its answer.
+  const rawTransport: ServerTransport = new WebSocketServerTransport(socket as any);
+  const earlyMessages: ClientMessage[] = [];
+  let closedEarly = false;
+  rawTransport.onClose?.(() => { closedEarly = true; });
+  rawTransport.onMessage((message) => {
+    if (earlyMessages.length < MAX_EARLY_MESSAGES) earlyMessages.push(message);
+    else socket.close?.(1008, "Too many messages before authentication");
+  });
+
   let user: UserContext;
   if (preVerifiedUser) {
     // Upstream (createAuthenticatedWSS' verifyClient) already ran
@@ -219,8 +330,13 @@ export async function handleConnection(
         rolesClaim: options.rolesClaim,
       });
     } catch (err) {
-      onEvent?.({ type: "auth:failure", error: _normalizeError(err) });
+      rawTransport.dispose?.();
+      onEvent({ type: "auth:failure", error: _normalizeError(err) });
       throw err;
+    }
+    if (closedEarly) {
+      rawTransport.dispose?.();
+      throw new Error(`${ERROR_PREFIX} The connection was closed while its token was being verified.`);
     }
   }
 
@@ -232,22 +348,64 @@ export async function handleConnection(
   let initialExpParseFailed = false;
   const initialExpiresAt = _getExpFromToken(token, sessionGraceMs, (e) => {
     initialExpParseFailed = true;
-    onEvent?.(e);
+    onEvent(e);
   });
 
   if (initialExpParseFailed && expParseFailurePolicy === "close") {
     const err = new Error(
       `${ERROR_PREFIX} JWT exp claim unparseable under 'close' policy; rejecting connection.`,
     );
-    onEvent?.({ type: "auth:failure", error: err });
+    rawTransport.dispose?.();
+    onEvent({ type: "auth:failure", error: err });
     throw err;
   }
 
-  onEvent?.({ type: "auth:success", user });
-  onEvent?.({ type: "connection:open", user });
+  onEvent({ type: "auth:success", user });
+  onEvent({ type: "connection:open", user });
 
   const initialSub = user.sub;
-  const core = options.createCores(user);
+  const initialOrgId = user.orgId;
+
+  // A failure in here is the application's, not the client's. It used to
+  // close the connection as "Unauthorized" and leave no trace anywhere.
+  function failSetup(err: unknown): never {
+    const error = _normalizeError(err);
+    console.error(`${ERROR_PREFIX} createCores failed; closing the connection:`, error);
+    onEvent({ type: "core:failure", user, error });
+    onEvent({ type: "connection:close", user });
+    rawTransport.dispose?.();
+    throw Object.assign(new SessionSetupError(error.message), { cause: error });
+  }
+
+  let core: EventTarget;
+  try {
+    core = options.createCores(user);
+    if (typeof (core as Partial<EventTarget> | null | undefined)?.addEventListener !== "function") {
+      throw new Error(
+        "createCores must return the Core itself (an EventTarget), synchronously; got " +
+        `${_isThenable(core) ? "a Promise" : core === null ? "null" : typeof core}.`,
+      );
+    }
+  } catch (err) {
+    failSetup(err);
+  }
+
+  let requiredPermissions = new Map<string, string>();
+  let disposed = false;
+
+  function closeCore(): void {
+    const report = (err: unknown): void => {
+      const error = _normalizeError(err);
+      console.error(`${ERROR_PREFIX} onConnectionClose failed:`, error);
+      onEvent({ type: "core:failure", user, error });
+    };
+    try {
+      const result = options.onConnectionClose?.(core, user) as unknown;
+      if (_isThenable(result)) result.then(undefined, report);
+    } catch (err) {
+      report(err);
+    }
+  }
 
   let sessionExpiresAt = initialExpiresAt;
 
@@ -267,8 +425,17 @@ export async function handleConnection(
       clearTimeout(expiryTimer);
       expiryTimer = null;
     }
-    if (sessionGraceMs <= 0 || sessionExpiresAt === Infinity) return;
+    // A refresh hook can settle after the connection is gone; its rollback
+    // must not arm a timer that nothing clears any more.
+    if (disposed || sessionGraceMs === 0 || sessionExpiresAt === Infinity) return;
     const delay = Math.max(0, sessionExpiresAt - Date.now());
+    if (delay > MAX_TIMER_MS) {
+      // Auth0 issues tokens for up to 30 days; a timer holds less than 25.
+      // Passed on as it is, the delay overflowed and the connection was
+      // closed as expired right after it opened.
+      expiryTimer = setTimeout(scheduleExpiryCheck, MAX_TIMER_MS);
+      return;
+    }
     expiryTimer = setTimeout(() => {
       socket.close?.(4401, "Session expired");
     }, delay);
@@ -310,9 +477,6 @@ export async function handleConnection(
   // so a flurry of refreshes only emits the warn once per connection.
   let refreshNoHandlerWarned = false;
 
-  // Create a transport wrapper that intercepts auth:refresh
-  const rawTransport: ServerTransport = new WebSocketServerTransport(socket as any);
-
   // `rawTransport.send()` can throw synchronously once the peer has
   // already closed (e.g. `ws` throws on a CLOSING/CLOSED socket).
   // The refresh chain has no realistic recovery — the client is gone,
@@ -345,17 +509,13 @@ export async function handleConnection(
       const isClosed = rs === undefined || rs === 2 || rs === 3;
       if (isClosed) return;
       const err = _normalizeError(sendErr);
-      if (onEvent) {
+      if (options.onEvent) {
         // Surface as a connection:close-shaped event would mislead
         // observers; the existing `auth:failure` slot is the closest
         // semantic match for "an outbound message could not be
-        // delivered against an open socket". Don't let a faulty
-        // observer break the send path itself.
-        try {
-          onEvent({ type: "auth:failure", error: err });
-        } catch {
-          /* observer faults are not the send path's problem */
-        }
+        // delivered against an open socket". `onEvent` is the safe
+        // wrapper, so a faulty observer cannot break the send path.
+        onEvent({ type: "auth:failure", error: err });
       } else {
         console.warn(
           `${ERROR_PREFIX} createAuthenticatedWSS: send() failed against an open socket: ${err.message}`,
@@ -363,6 +523,8 @@ export async function handleConnection(
       }
     }
   }
+
+  let deliver: (message: ClientMessage) => void;
 
   const interceptingTransport: ServerTransport = {
     // Route every outbound message through `_safeSend` — not just the
@@ -380,7 +542,7 @@ export async function handleConnection(
     // stable regardless of how the proxy chooses to send.
     send: _safeSend,
     onMessage(handler) {
-      rawTransport.onMessage((msg: any) => {
+      deliver = (msg: any) => {
         // Intercept auth:refresh before it reaches RemoteShellProxy
         if (msg.type === "cmd" && msg.name === "auth:refresh") {
           // Validate the refresh argument BEFORE handing it to
@@ -435,7 +597,7 @@ export async function handleConnection(
             const rateErr = new Error(
               `Token refresh rate limit exceeded; retry after ${remainingMs}ms`,
             );
-            onEvent?.({ type: "auth:refresh-failure", error: rateErr });
+            onEvent({ type: "auth:refresh-failure", error: rateErr });
             _safeSend({
               type: "throw",
               id: msg.id,
@@ -450,10 +612,20 @@ export async function handleConnection(
             rolesClaim: options.rolesClaim,
           })
             .then(async (newUser) => {
-              if (newUser.sub !== initialSub) {
-                onEvent?.({
+              // The connection ended while the token was being verified.
+              if (disposed) return;
+              // The Core was built for one user in one organization. A token
+              // of another organization is as foreign to it as a token of
+              // another user, even though `sub` is the same.
+              const mismatch = newUser.sub !== initialSub
+                ? { message: "Token subject mismatch", code: CODE_SUBJECT_MISMATCH }
+                : newUser.orgId !== initialOrgId
+                  ? { message: "Token organization mismatch", code: CODE_ORGANIZATION_MISMATCH }
+                  : null;
+              if (mismatch) {
+                onEvent({
                   type: "auth:refresh-failure",
-                  error: new Error("Token subject mismatch"),
+                  error: new Error(mismatch.message),
                 });
                 // Send a structured `throw` response BEFORE closing the
                 // socket so the client's `refreshToken()` promise rejects
@@ -470,9 +642,9 @@ export async function handleConnection(
                 _safeSend({
                   type: "throw",
                   id: msg.id,
-                  error: { name: "Error", message: "Token subject mismatch" },
+                  error: { name: "Error", ...mismatch },
                 });
-                socket.close?.(4403, "Token subject mismatch");
+                socket.close?.(4403, mismatch.message);
                 return;
               }
               // Pre-extend the session expiry BEFORE awaiting the hook.
@@ -489,7 +661,7 @@ export async function handleConnection(
               let refreshExpParseFailed = false;
               sessionExpiresAt = _getExpFromToken(newToken, sessionGraceMs, (e) => {
                 refreshExpParseFailed = true;
-                onEvent?.(e);
+                onEvent(e);
               });
 
               if (refreshExpParseFailed && expParseFailurePolicy === "close") {
@@ -504,7 +676,7 @@ export async function handleConnection(
                 // uphold, without tearing down a session that was
                 // otherwise still legitimate up to its original exp.
                 sessionExpiresAt = oldExpiresAt;
-                onEvent?.({
+                onEvent({
                   type: "auth:refresh-failure",
                   error: new Error(
                     "JWT exp claim unparseable under 'close' policy; refresh rejected.",
@@ -548,7 +720,7 @@ export async function handleConnection(
                 // the rollback of `user` / refresh event publication.
                 sessionExpiresAt = oldExpiresAt;
                 scheduleExpiryCheck();
-                onEvent?.({
+                onEvent({
                   type: "auth:refresh-failure",
                   error: hookErr instanceof Error ? hookErr : new Error(String(hookErr)),
                 });
@@ -559,6 +731,8 @@ export async function handleConnection(
                 });
                 return;
               }
+              // The connection ended while the hook was running.
+              if (disposed) return;
               user = newUser;
               // sessionExpiresAt + timer are already at the new value.
               // Record the commit timestamp BEFORE sending the success
@@ -571,18 +745,23 @@ export async function handleConnection(
               // count as a "successful" refresh and must not start the
               // rate-limit clock.
               lastRefreshAt = Date.now();
-              onEvent?.({ type: "auth:refresh", user: newUser });
+              onEvent({ type: "auth:refresh", user: newUser });
               _safeSend({ type: "return", id: msg.id, value: undefined });
             })
             .catch((err) => {
-              onEvent?.({
+              if (disposed) return;
+              onEvent({
                 type: "auth:refresh-failure",
                 error: _normalizeError(err),
               });
               _safeSend({
                 type: "throw",
                 id: msg.id,
-                error: { name: "Error", message: "Token refresh failed" },
+                error: {
+                  name: "Error",
+                  message: "Token refresh failed",
+                  ...(_isTokenRejection(err) ? { code: CODE_TOKEN_REJECTED } : {}),
+                },
               });
             })
             .finally(() => {
@@ -594,19 +773,52 @@ export async function handleConnection(
             });
           return; // Do not forward to RemoteShellProxy
         }
+        // Declarative authorization (SPEC-REMOTE §5.3.1). Checked against
+        // `user`, which a successful `auth:refresh` replaces, so a
+        // permission that was taken away stops working with the next
+        // refresh whether or not `onTokenRefresh` is wired.
+        const permission = msg.type === "cmd" ? requiredPermissions.get(msg.name) : undefined;
+        if (permission !== undefined && !user.permissions.includes(permission)) {
+          _safeSend({
+            type: "throw",
+            id: msg.id,
+            error: {
+              name: "ForbiddenError",
+              message: `Missing permission: ${permission}`,
+              code: CODE_FORBIDDEN,
+            },
+          });
+          return; // Never reaches the Core
+        }
         // Forward all other messages to the proxy
         handler(msg);
-      });
+      };
+      rawTransport.onMessage(deliver);
     },
     onClose: rawTransport.onClose?.bind(rawTransport),
+    // Called once: `RemoteShellProxy.dispose()` guards against a second run.
     dispose() {
+      disposed = true;
       if (expiryTimer !== null) clearTimeout(expiryTimer);
-      onEvent?.({ type: "connection:close", user });
+      onEvent({ type: "connection:close", user });
       rawTransport.dispose?.();
+      closeCore();
     },
   };
 
-  return new RemoteShellProxy(core, interceptingTransport, options.proxyOptions);
+  let shell: RemoteShellProxy;
+  try {
+    requiredPermissions = _requiredPermissions(core);
+    shell = new RemoteShellProxy(core, interceptingTransport, options.proxyOptions);
+  } catch (err) {
+    // e.g. the Core's class declares no `static wcBindable`.
+    disposed = true;
+    if (expiryTimer !== null) clearTimeout(expiryTimer);
+    closeCore();
+    failSetup(err);
+  }
+  for (const message of earlyMessages) deliver!(message);
+  return shell;
 }
 
 /**
@@ -762,6 +974,14 @@ export async function createAuthenticatedWSS(
     exposeAuthConfig?: ExposeAuthConfigOptions;
   },
 ) {
+  assertAllowedOrigins(options.allowedOrigins);
+  assertMaxPayload(options.maxPayload);
+  assertDuration("sessionGraceMs", options.sessionGraceMs);
+  assertDuration("minRefreshIntervalMs", options.minRefreshIntervalMs);
+  assertDuration("heartbeatMs", options.heartbeatMs, MAX_TIMER_MS);
+  assertExpParseFailurePolicy(options.expParseFailurePolicy);
+  const onEvent = _safeObserver(options.onEvent);
+
   const { WebSocketServer } = await import("ws");
   let attachedServer:
     | import("node:http").Server
@@ -798,9 +1018,7 @@ export async function createAuthenticatedWSS(
   // 256 KiB default — see `AuthenticatedConnectionOptions.maxPayload`
   // in src/types.ts for the full rationale (sized for typical RPC
   // commands while still cutting `ws`'s permissive 100 MiB default
-  // by ~400x). Forwarded verbatim to `new WebSocketServer({...})`,
-  // so `0` / `Infinity` / unset all map to the same "use ws default"
-  // semantics ws itself implements.
+  // by ~400x).
   const maxPayload = options.maxPayload ?? 256 * 1024;
 
   const heartbeatMs = options.heartbeatMs ?? 0;
@@ -833,6 +1051,10 @@ export async function createAuthenticatedWSS(
       if (options.allowedOrigins && options.allowedOrigins.length > 0) {
         const origin = info.req.headers.origin;
         if (!origin || !options.allowedOrigins.includes(origin)) {
+          onEvent({
+            type: "auth:failure",
+            error: new Error(`${ERROR_PREFIX} Forbidden origin: ${origin ?? "(none)"}`),
+          });
           cb(false, 403, "Forbidden origin");
           return;
         }
@@ -842,7 +1064,7 @@ export async function createAuthenticatedWSS(
       try {
         token = extractTokenFromProtocol(protocolHeader);
       } catch (err) {
-        options.onEvent?.({
+        onEvent({
           type: "auth:failure",
           error: _normalizeError(err),
         });
@@ -859,7 +1081,7 @@ export async function createAuthenticatedWSS(
           cb(true);
         })
         .catch((err) => {
-          options.onEvent?.({
+          onEvent({
             type: "auth:failure",
             error: _normalizeError(err),
           });
@@ -968,6 +1190,7 @@ export async function createAuthenticatedWSS(
           rolesClaim: options.rolesClaim,
           createCores: options.createCores,
           proxyOptions: options.proxyOptions,
+          onConnectionClose: options.onConnectionClose,
           onEvent: options.onEvent,
           onTokenRefresh: options.onTokenRefresh,
           sessionGraceMs: options.sessionGraceMs,
@@ -976,8 +1199,11 @@ export async function createAuthenticatedWSS(
           preVerifiedUser,
         },
       );
-    } catch (_err) {
-      socket.close(1008, "Unauthorized");
+    } catch (err) {
+      // `1008` makes the client drop its token as refused. A Core that
+      // could not be built says nothing about the token.
+      if (err instanceof SessionSetupError) socket.close(1011, "Session setup failed");
+      else socket.close(1008, "Unauthorized");
     }
   });
 

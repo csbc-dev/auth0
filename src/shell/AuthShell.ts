@@ -1,8 +1,8 @@
 import { WebSocketClientTransport } from "@wc-bindable/remote";
 import type { ClientTransport, ClientMessage, ServerMessage } from "@wc-bindable/remote";
 import { AuthCore } from "../core/AuthCore.js";
-import { raiseError, raiseOwnershipError, ERROR_PREFIX } from "../raiseError.js";
-import { IWcBindable, AuthMode, AuthShellOptions, AuthError, AuthUser } from "../types.js";
+import { raiseError, raiseOwnershipError, raiseTokenError, ERROR_PREFIX } from "../raiseError.js";
+import { IWcBindable, AuthMode, AuthShellOptions, AuthError, AuthUser, ConnectionCloseInfo } from "../types.js";
 import { freezeWcBindable } from "../freezeWcBindable.js";
 import { PROTOCOL_PREFIX } from "../protocolPrefix.js";
 
@@ -19,6 +19,12 @@ type RefreshResponseMessage = Extract<ServerMessage, { type: "return" | "throw" 
  * which the `auth0-gate:user-changed` consumers depend on.
  */
 export const DEFAULT_SCOPE = "openid profile email";
+
+/** Reason sent with the `1000` of a close this side asked for. */
+const CLIENT_CLOSE_REASON = "Client disconnect";
+
+/** `closeInfo` after a handshake that was to replace the connection failed. */
+const HANDSHAKE_FAILED: ConnectionCloseInfo = Object.freeze({ code: 1006, reason: "WebSocket handshake failed" });
 
 /**
  * Remote-capable authentication shell.
@@ -90,6 +96,7 @@ export class AuthShell extends EventTarget {
   private _ws: WebSocket | null = null;
   private _transport: InterceptingClientTransport | null = null;
   private _url: string = "";
+  private _closeInfo: ConnectionCloseInfo | null = null;
   private _mode: AuthMode = "local";
   // Audience passed to initialize(). Cached so connect() / reconnect()
   // can fail fast in remote mode when it's missing — the server's
@@ -166,6 +173,15 @@ export class AuthShell extends EventTarget {
           return;
         }
         const ce = e as CustomEvent;
+        // No connection outlives the authentication it was opened with.
+        // `logout()` has closed it by now; this covers the transitions
+        // AuthCore finds out about itself — another user signed in through
+        // a popup (published as `false` then `true`), or a re-run
+        // `initialize()` that finds the session gone. Closed before the
+        // event goes out, so a listener sees `connected === false` already.
+        if (name === "auth0-gate:authenticated-changed" && ce.detail === false) {
+          this._dropConnection(null);
+        }
         outer.dispatchEvent(new CustomEvent(name, {
           detail: ce.detail,
           bubbles: true,
@@ -195,6 +211,24 @@ export class AuthShell extends EventTarget {
 
   get connected(): boolean {
     return this._connected;
+  }
+
+  /**
+   * How the last connection ended (see {@link ConnectionCloseInfo}), or
+   * `null` while one is open, before the first one, and after a close that
+   * needs no reaction: `logout()`, or another user having signed in.
+   *
+   * `connected` only says that the connection is gone. The code tells an
+   * expired session (`4401`, connect again) from a refused identity
+   * (`4403`, sign in again) and from a server that went away.
+   */
+  get closeInfo(): ConnectionCloseInfo | null {
+    return this._closeInfo;
+  }
+
+  /** The `appState` the redirect callback returned. See {@link AuthCore.appState}. */
+  get appState(): unknown {
+    return this._core.appState;
   }
 
   /**
@@ -356,9 +390,7 @@ export class AuthShell extends EventTarget {
     // been invalidated by Auth0; resolving the racing connect would
     // leave the application advertising `connected` against a server
     // that no longer honours the bearer.
-    this._connectGeneration++;
-    this._closeWebSocket();
-    this._setConnected(false);
+    this._dropConnection(null);
     return this._core.logout(options);
   }
 
@@ -382,9 +414,9 @@ export class AuthShell extends EventTarget {
     // disconnect that lands between the WebSocket `open` event and
     // the connect()'s `_setConnected(true)` would still see the
     // racing connect publish `connected=true` post-disconnect.
-    this._connectGeneration++;
-    this._closeWebSocket();
-    this._setConnected(false);
+    this._dropConnection(
+      this._connected ? { code: 1000, reason: CLIENT_CLOSE_REASON } : this._closeInfo,
+    );
   }
 
   async getToken(options?: Record<string, any>): Promise<string | null> {
@@ -500,7 +532,7 @@ export class AuthShell extends EventTarget {
       // server-accepted state (typically null on first attempt).
       const token = await this._core.fetchToken();
       if (!token) {
-        raiseError("Failed to obtain access token.");
+        raiseTokenError("Failed to obtain access token.", this._core.error);
       }
       // A `disconnect()` / `logout()` that landed during fetchToken()
       // means the token we just obtained is destined for a session the
@@ -537,7 +569,18 @@ export class AuthShell extends EventTarget {
       this._closeWebSocket();
 
       this._url = url;
-      const ws = new WebSocket(url, [`${PROTOCOL_PREFIX}${token}`]);
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(url, [`${PROTOCOL_PREFIX}${token}`]);
+      } catch (err) {
+        // The constructor throws on a URL it cannot parse. The previous
+        // socket is closed by now, so this is a failed handshake like the
+        // one below: without the same cleanup `connected` stayed `true`
+        // with no socket behind it, and `_url` kept the bad URL.
+        this._url = priorUrl;
+        this._setClosed(HANDSHAKE_FAILED);
+        throw err;
+      }
       this._ws = ws;
 
       // Pass the about-to-be-committed `token` as `committedToken` so
@@ -572,7 +615,10 @@ export class AuthShell extends EventTarget {
           };
           const onError = (): void => {
             ws.removeEventListener("open", onOpen);
-            reject(new Error(`${ERROR_PREFIX} WebSocket connection failed: ${url}`));
+            reject(_withCloseCode(
+              new Error(`${ERROR_PREFIX} WebSocket connection failed: ${url}`),
+              HANDSHAKE_FAILED,
+            ));
           };
           ws.addEventListener("open", onOpen, { once: true });
           ws.addEventListener("error", onError, { once: true });
@@ -587,7 +633,7 @@ export class AuthShell extends EventTarget {
         // failure mode against a URL the caller may have already
         // identified as bad.
         this._url = priorUrl;
-        this._setConnected(false);
+        this._setClosed(HANDSHAKE_FAILED);
         throw err;
       }
 
@@ -667,7 +713,7 @@ export class AuthShell extends EventTarget {
     // next refresh past the server-side deadline.
     const token = await this._core.fetchFreshToken();
     if (!token) {
-      raiseError("Failed to refresh access token.");
+      raiseTokenError("Failed to refresh access token.", this._core.error);
     }
 
     // Use a package-namespaced prefix so a generated refresh id cannot
@@ -685,8 +731,22 @@ export class AuthShell extends EventTarget {
     // local `assertDefined(transport)` helper. Keeping the guard here
     // preserves the invariant check AND the narrowing in one step;
     // changing `raiseError` to return `void` would break this.
+    //
+    // Both are read again here because the token fetch above took time: a
+    // server close in the meantime nulls `_ws` but leaves `_transport` in
+    // place. Checking the transport alone let the code below run into
+    // `ws.addEventListener` on `null`, which rejected with a TypeError and
+    // left the 30-second timer behind to throw another one.
     if (!transport) {
       raiseError("No active connection. Call connect() first.");
+    }
+    if (!ws) {
+      // Only a close by the server or the network leaves the transport
+      // behind, and it always records how the connection ended.
+      throw _withCloseCode(
+        new Error(`${ERROR_PREFIX} The connection was closed before the new token could be sent.`),
+        this._closeInfo!,
+      );
     }
 
     await new Promise<void>((resolve, reject) => {
@@ -704,12 +764,15 @@ export class AuthShell extends EventTarget {
       const onMessage = (msg: RefreshResponseMessage) => {
         cleanup();
         if (msg.type === "return") resolve();
-        else reject(new Error(_getErrorMessage(msg.error)));
+        else reject(_toRefreshError(msg.error));
       };
 
-      const onClose = () => {
+      const onClose = (event: CloseEvent) => {
         cleanup();
-        reject(new Error("WebSocket closed before token refresh completed"));
+        reject(_withCloseCode(
+          new Error("WebSocket closed before token refresh completed"),
+          _closeInfoOf(event),
+        ));
       };
 
       const onError = () => {
@@ -824,7 +887,7 @@ export class AuthShell extends EventTarget {
       // aligned with the last session the server actually honoured.
       const token = await this._core.fetchFreshToken();
       if (!token) {
-        raiseError("Failed to refresh access token.");
+        raiseTokenError("Failed to refresh access token.", this._core.error);
       }
       if (this._connectGeneration !== myGeneration) {
         raiseError("reconnect(): superseded by disconnect()/logout() during token fetch.");
@@ -869,7 +932,10 @@ export class AuthShell extends EventTarget {
           };
           const onError = (): void => {
             ws.removeEventListener("open", onOpen);
-            reject(new Error(`${ERROR_PREFIX} WebSocket reconnection failed: ${this._url}`));
+            reject(_withCloseCode(
+              new Error(`${ERROR_PREFIX} WebSocket reconnection failed: ${this._url}`),
+              HANDSHAKE_FAILED,
+            ));
           };
           ws.addEventListener("open", onOpen, { once: true });
           ws.addEventListener("error", onError, { once: true });
@@ -878,7 +944,7 @@ export class AuthShell extends EventTarget {
         if (this._ws === ws) {
           this._ws = null;
         }
-        this._setConnected(false);
+        this._setClosed(HANDSHAKE_FAILED);
         throw err;
       }
 
@@ -972,7 +1038,7 @@ export class AuthShell extends EventTarget {
     ws.addEventListener("close", (event: CloseEvent) => {
       if (this._ws !== ws) return;
       this._ws = null;
-      this._setConnected(false);
+      this._setClosed(_closeInfoOf(event));
       if (
         event?.code === 1008 &&
         this._core.token === committedToken &&
@@ -983,9 +1049,27 @@ export class AuthShell extends EventTarget {
     });
   }
 
+  /** Publish the end of a connection, with `closeInfo` readable from the event on. */
+  private _setClosed(info: ConnectionCloseInfo | null): void {
+    this._closeInfo = info;
+    this._setConnected(false);
+  }
+
+  /**
+   * Close the connection (if any) and veto any handshake in flight. The
+   * body of `logout()` and `disconnect()`, and of the sign-out that
+   * AuthCore publishes when another user signs in.
+   */
+  private _dropConnection(info: ConnectionCloseInfo | null): void {
+    this._connectGeneration++;
+    this._closeWebSocket();
+    this._setClosed(info);
+  }
+
   private _setConnected(value: boolean): void {
     if (this._connected === value) return;
     this._connected = value;
+    if (value) this._closeInfo = null;
     // Dispatch on `_target` (Auth element or the shell itself if no
     // target was provided). Prior to K-001 this fired on `this`, so the
     // event was stranded on the AuthShell instance and never reached
@@ -1045,7 +1129,7 @@ export class AuthShell extends EventTarget {
       const ws = this._ws;
       this._ws = null;
       try {
-        ws.close(1000, "Client disconnect");
+        ws.close(1000, CLIENT_CLOSE_REASON);
       } catch {
         // See JSDoc — swallow runtime-specific synchronous throws so
         // the caller observes a clean teardown. The transport's own
@@ -1054,8 +1138,13 @@ export class AuthShell extends EventTarget {
       }
     }
     if (this._transport) {
-      this._transport.dispose();
+      // Not a bare `dispose()`: that only detaches the transport, and the
+      // `RemoteCoreProxy` on top of it would never hear of the close. Its
+      // `reconnect()` then refused the replacement transport ("already
+      // connected"), and its calls in flight waited for their timeout.
+      const transport = this._transport;
       this._transport = null;
+      transport.shutdown();
     }
   }
 
@@ -1193,7 +1282,29 @@ export function currentAuthTransport(transport: ClientTransport): ClientTranspor
   return _connections.get(transport)?.current ?? transport;
 }
 
+/** What `<auth0-session>` needs to know about the proxy's use of its transport. */
+export interface AuthTransportObserver {
+  /** The first `sync` response has been handed to the proxy. */
+  onSync(): void;
+  /**
+   * The proxy let go of a transport that is still connected: no `sync`
+   * response within its deadline, or one it had to refuse.
+   */
+  onAbandoned(): void;
+}
+
+/**
+ * Package-internal: watch a transport AuthShell handed out. A no-op for any
+ * other transport. Not re-exported from the package entry point.
+ */
+export function observeAuthTransport(transport: ClientTransport, observer: AuthTransportObserver): void {
+  if (transport instanceof InterceptingClientTransport) transport.observer = observer;
+}
+
 class InterceptingClientTransport implements ClientTransport {
+  observer: AuthTransportObserver | null = null;
+  private _closeHandler: (() => void) | null = null;
+  private _disposed = false;
   private _base: WebSocketClientTransport;
   private _handler: ((message: ServerMessage) => void) | null = null;
   private _responseInterceptors = new Map<string, (message: RefreshResponseMessage) => void>();
@@ -1205,6 +1316,7 @@ class InterceptingClientTransport implements ClientTransport {
         return;
       }
       this._handler?.(message);
+      if (message.type === "sync") this.observer?.onSync();
     });
   }
 
@@ -1217,10 +1329,40 @@ class InterceptingClientTransport implements ClientTransport {
   }
 
   onClose(handler: () => void): void {
-    this._base.onClose?.(handler);
+    this._closeHandler = handler;
+    this._base.onClose?.(() => this._reportClose());
   }
 
+  /** Called by the consumer (`RemoteCoreProxy`) when it is done with the transport. */
   dispose(): void {
+    if (this._disposed) return;
+    // The consumer also disposes a transport it was told is closed; then
+    // `_closeHandler` is gone already and there is nothing to report.
+    const abandoned = this._closeHandler !== null;
+    this._detach();
+    if (abandoned) this.observer?.onAbandoned();
+  }
+
+  /**
+   * Called by AuthShell when it closes the socket. Tells the consumer the
+   * transport is closed, as the socket's own `close` event would have —
+   * AuthShell detaches from the socket without waiting for that event.
+   */
+  shutdown(): void {
+    this._reportClose();
+    this._detach();
+  }
+
+  private _reportClose(): void {
+    const handler = this._closeHandler;
+    this._closeHandler = null;
+    handler?.();
+  }
+
+  private _detach(): void {
+    if (this._disposed) return;
+    this._disposed = true;
+    this._closeHandler = null;
     this._responseInterceptors.clear();
     this._handler = null;
     this._base.dispose?.();
@@ -1242,6 +1384,26 @@ class InterceptingClientTransport implements ClientTransport {
     handler(message);
     return true;
   }
+}
+
+/**
+ * Code and reason of a `close` event. Not every WebSocket implementation
+ * passes a full `CloseEvent`; a missing code reads as `1006` (abnormal).
+ */
+function _closeInfoOf(event: Partial<CloseEvent> | undefined): ConnectionCloseInfo {
+  return { code: event?.code ?? 1006, reason: event?.reason ?? "" };
+}
+
+/** Attach the WebSocket close code, so that a caller can branch on `4401` / `4403`. */
+function _withCloseCode(err: Error, info: ConnectionCloseInfo): Error {
+  return Object.assign(err, { closeCode: info.code, closeReason: info.reason });
+}
+
+/** The server's refusal of an `auth:refresh`, with its `code` when it sent one. */
+function _toRefreshError(error: unknown): Error {
+  const err = new Error(_getErrorMessage(error));
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return typeof code === "string" ? Object.assign(err, { code }) : err;
 }
 
 function _getErrorMessage(error: unknown): string {

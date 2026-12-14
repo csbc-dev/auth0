@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AuthConfigHandlerOptions } from "../types.js";
+import { assertAllowedOrigins } from "./validateOptions.js";
 
 const DEFAULT_PATH = "/auth-config";
 const DEFAULT_CACHE_CONTROL = "private, max-age=60";
@@ -42,6 +43,7 @@ export function createAuthConfigHandler(
 ): (req: IncomingMessage, res: ServerResponse) => boolean {
   const path = options.path ?? DEFAULT_PATH;
   const cacheControl = options.cacheControl ?? DEFAULT_CACHE_CONTROL;
+  assertAllowedOrigins(options.allowedOrigins, true);
   const allowedOrigins = options.allowedOrigins ?? [];
 
   return function handle(req: IncomingMessage, res: ServerResponse): boolean {

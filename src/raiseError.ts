@@ -24,6 +24,22 @@ export function raiseError(message: string): never {
 }
 
 /**
+ * Throw for a token the Auth0 SDK could not issue. The SDK's own error
+ * travels along as `cause`, and its OAuth / OIDC code (`login_required`,
+ * `invalid_grant`, ...) as `error`, so that a caller of `connect()` /
+ * `reconnect()` / `refreshToken()` can tell "sign in again" from a
+ * failure worth retrying without reading `authEl.error` on the side.
+ */
+export function raiseTokenError(message: string, cause: unknown): never {
+  const err = new Error(`${ERROR_PREFIX} ${message}`);
+  // Not the `new Error(message, { cause })` form: the package targets ES2020.
+  if (cause) Object.defineProperty(err, "cause", { value: cause, writable: true, configurable: true });
+  const code = (cause as { error?: unknown } | null | undefined)?.error;
+  if (typeof code === "string") Object.assign(err, { error: code });
+  throw err;
+}
+
+/**
  * Throw a Connection Ownership violation (SPEC-REMOTE §3.7) error
  * tagged with `OWNERSHIP_ERROR_MARKER` so callers can identify it
  * without relying on brittle message-substring matching.

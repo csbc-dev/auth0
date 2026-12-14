@@ -16,7 +16,7 @@ export type {
   IWritableConfig, IWritableTagNames,
   AuthUser, AuthError, AuthConfigValues, AuthCoreValues, AuthValues,
   Auth0ClientOptions,
-  AuthShellValues, AuthShellOptions, AuthMode,
+  AuthShellValues, AuthShellOptions, AuthMode, ConnectionCloseInfo,
   UserContext, AuthenticatedConnectionOptions, VerifyTokenOptions,
   IWcBindable, IWcBindableProperty, IWcBindableInput, IWcBindableCommand,
   // Deprecated — kept for backward compatibility, see types.ts

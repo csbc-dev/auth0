@@ -86,6 +86,14 @@ export interface IWcBindableInput extends WcBindableInput {
 export interface IWcBindableCommand extends WcBindableCommand {
   readonly name: string;
   readonly async?: boolean;
+  /**
+   * Auth0 permission the user must hold to call this command.
+   *
+   * Enforced by `handleConnection()` / `createAuthenticatedWSS()` before
+   * the command reaches the Core (SPEC-REMOTE §5.3.1). A field of this
+   * package: a Core served any other way is not protected by it.
+   */
+  readonly requiresPermission?: string;
 }
 
 /**
@@ -233,6 +241,17 @@ export interface AuthShellValues {
 }
 
 /**
+ * How the last WebSocket connection of an `AuthShell` / `<auth0-gate>`
+ * ended: the close code and reason of the server or the network, `1006`
+ * when a handshake that was to replace the connection failed, or `1000`
+ * when `disconnect()` (or removing the element) closed it.
+ */
+export interface ConnectionCloseInfo {
+  readonly code: number;
+  readonly reason: string;
+}
+
+/**
  * Deployment mode for AuthShell / `<auth0-gate>`.
  *
  * - `"local"`: Auth0-only. `.token` / `getToken()` are JS-reachable so the
@@ -311,7 +330,10 @@ export interface UserContext {
 export interface AuthenticatedConnectionOptions {
   auth0Domain: string;
   auth0Audience: string;
-  /** Allowed Origin list (CSRF prevention). */
+  /**
+   * Allowed Origin list (CSRF prevention). Leave it out to accept any
+   * origin; an empty array is an error.
+   */
   allowedOrigins?: string[];
   /**
    * JWT claim key used to read Auth0 RBAC roles. Forwarded to
@@ -347,6 +369,16 @@ export interface AuthenticatedConnectionOptions {
    * — its `updateUser` is a single-call atomic update.
    */
   onTokenRefresh?: (core: EventTarget, user: UserContext) => void | Promise<void>;
+  /**
+   * Called once when a connection ends, however it ends, with the Core that
+   * `createCores` returned for it. Release here what the Core holds on to:
+   * subscriptions, timers, provider handles. Dropping the last reference is
+   * not enough for a Core that something else still refers to.
+   *
+   * May be async. A failure is reported as `core:failure` and affects
+   * nothing else.
+   */
+  onConnectionClose?: (core: EventTarget, user: UserContext) => void | Promise<void>;
   proxyOptions?: import("@wc-bindable/remote").RemoteShellProxyOptions;
   /**
    * Maximum WebSocket message size in bytes accepted by the server.

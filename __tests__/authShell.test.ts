@@ -2786,4 +2786,94 @@ describe("AuthShell", () => {
       expect(() => transport.dispose?.()).not.toThrow();
     });
   });
+
+  describe("how a connection ended, and why a call failed", () => {
+    async function connected(getTokenSilently = vi.fn().mockResolvedValue("token")) {
+      createAuth0Client.mockResolvedValue(createMockAuth0Client({ getTokenSilently }));
+      const sockets: MockWebSocket[] = [];
+      vi.stubGlobal("WebSocket", class extends MockWebSocket {
+        constructor(url: string, protocols?: string | string[]) {
+          if (url.startsWith("bad")) throw new SyntaxError("Invalid URL");
+          super(url, protocols);
+          sockets.push(this);
+        }
+      });
+      const shell = new AuthShell();
+      await shell.initialize({ domain: "d", clientId: "c", audience: "a", mode: "remote" });
+      const transport = await shell.connect("ws://localhost:3000");
+      return { shell, transport, sockets, getTokenSilently };
+    }
+    afterEach(() => { vi.stubGlobal("WebSocket", MockWebSocket); });
+
+    it("closeInfo: the server's code, then null with the next connection", async () => {
+      const { shell, sockets } = await connected();
+      expect(shell.closeInfo).toBeNull();
+      sockets[0]._emit("close", { code: 4401, reason: "Session expired" });
+      expect(shell.closeInfo).toEqual({ code: 4401, reason: "Session expired" });
+      await shell.reconnect();
+      expect(shell.closeInfo).toBeNull();
+    });
+
+    it("closeInfo: 1000 after disconnect(), unchanged by one that had nothing to close", async () => {
+      const { shell, sockets } = await connected();
+      shell.disconnect();
+      expect(shell.closeInfo).toEqual({ code: 1000, reason: "Client disconnect" });
+      await shell.reconnect();
+      sockets[1]._emit("close", { code: 1012, reason: "" });
+      shell.disconnect();
+      expect(shell.closeInfo).toEqual({ code: 1012, reason: "" });
+    });
+
+    it("a URL the WebSocket constructor refuses leaves neither connected=true nor the URL behind", async () => {
+      const { shell, sockets } = await connected();
+      await expect(shell.connect("bad url")).rejects.toThrow("Invalid URL");
+      expect(shell.connected).toBe(false);
+      await shell.reconnect();
+      expect(sockets.at(-1)!.url).toBe("ws://localhost:3000");
+    });
+
+    it("refreshToken() fails cleanly when the server closed during the token fetch", async () => {
+      vi.useFakeTimers();
+      try {
+        let resolve!: (t: string) => void;
+        const getTokenSilently = vi.fn().mockResolvedValueOnce("token")
+          .mockReturnValueOnce(new Promise((r) => { resolve = r; }));
+        const { shell, sockets } = await connected(getTokenSilently);
+        const refreshing = shell.refreshToken();
+        await Promise.resolve();
+        sockets[0]._emit("close", { code: 4401, reason: "Session expired" });
+        resolve("fresh");
+        await expect(refreshing).rejects.toMatchObject({
+          message: expect.stringContaining("closed before the new token could be sent"),
+          closeCode: 4401,
+        });
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each(["connect", "reconnect", "refreshToken"] as const)("%s() says when the user has to sign in again", async (call) => {
+      const getTokenSilently = vi.fn().mockResolvedValueOnce("token");
+      const { shell } = await connected(getTokenSilently);
+      const cause = { error: "login_required", error_description: "Login required" };
+      getTokenSilently.mockRejectedValue(cause);
+      await expect(shell[call]("ws://localhost:3000")).rejects.toMatchObject({ error: "login_required", cause });
+      getTokenSilently.mockReset().mockResolvedValue(null);
+      const err: any = await shell[call]("ws://localhost:3000").then(() => null, (e) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(err.error).toBeUndefined();
+      expect(err.cause).toBeUndefined();
+    });
+
+    it("tells the consumer of the transport about a close this side makes", async () => {
+      const { shell, transport } = await connected();
+      const onClose = vi.fn();
+      transport.onClose!(onClose);
+      shell.disconnect();
+      expect(onClose).toHaveBeenCalledOnce();
+      transport.dispose!();
+      expect(onClose).toHaveBeenCalledOnce();
+    });
+  });
 });

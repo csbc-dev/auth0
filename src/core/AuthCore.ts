@@ -25,6 +25,20 @@ function _normalizeAuthError(err: unknown): AuthError | Error {
   return new Error(typeof err === "string" ? err : String(err));
 }
 
+/** Same Auth0 user, in the same organization (if any). */
+function _sameIdentity(a: AuthUser | null, b: { sub?: string; org_id?: unknown } | null | undefined): boolean {
+  return a?.sub === b?.sub && a?.org_id === b?.org_id;
+}
+
+/** Separate the SDK's `appState` from the authorization parameters. */
+function _splitAppState(
+  options: Record<string, any> | undefined,
+): { appState: unknown; params: Record<string, any> | undefined } {
+  if (!options || !("appState" in options)) return { appState: undefined, params: options };
+  const { appState, ...params } = options;
+  return { appState, params };
+}
+
 /**
  * Headless authentication core based on Auth0 SPA SDK.
  * Requires browser globals (location, history) for redirect callback handling.
@@ -138,6 +152,7 @@ export class AuthCore extends EventTarget {
   private _token: string | null = null;
   private _loading: boolean = false;
   private _error: AuthError | Error | null = null;
+  private _appState: unknown = null;
   private _initPromise: Promise<void> | null = null;
   private _initInFlight: boolean = false;
 
@@ -164,6 +179,15 @@ export class AuthCore extends EventTarget {
 
   get error(): AuthError | Error | null {
     return this._error;
+  }
+
+  /**
+   * The `appState` passed to `login({ appState })`, as it came back with
+   * the redirect callback this page load processed; `null` otherwise.
+   * Typically the place to return to (`{ returnTo: "/orders/42" }`).
+   */
+  get appState(): unknown {
+    return this._appState;
   }
 
   /**
@@ -343,16 +367,28 @@ export class AuthCore extends EventTarget {
       // 等を投げて初期化全体が失敗する。
       const query = globalThis.location?.search || "";
       const params = new URLSearchParams(query);
+      let callbackError: AuthError | Error | null = null;
       if (params.has("code") && params.has("state")) {
-        await this._sdk.handleRedirectCallback();
-        // URLからcode/stateパラメータのみ除去（他のパラメータは保持）
-        const url = new URL(globalThis.location.href);
-        url.searchParams.delete("code");
-        url.searchParams.delete("state");
-        globalThis.history.replaceState({}, document.title, url.toString());
+        try {
+          const result = await this._sdk.handleRedirectCallback();
+          this._appState = result?.appState ?? null;
+          // URLからcode/stateパラメータのみ除去（他のパラメータは保持）
+          const url = new URL(globalThis.location.href);
+          url.searchParams.delete("code");
+          url.searchParams.delete("state");
+          globalThis.history.replaceState({}, document.title, url.toString());
+        } catch (e: unknown) {
+          // A failed callback says nothing about an existing session: the
+          // `code` / `state` pair may belong to another OAuth flow on this
+          // page, or be a used one brought back by the browser's history.
+          // Sync the state below all the same — skipping it showed a
+          // signed-in user as signed out — and publish the error after it.
+          callbackError = _normalizeAuthError(e);
+        }
       }
 
       await this._syncState();
+      if (callbackError) this._setError(callbackError);
       this._setLoading(false);
     } catch (e: unknown) {
       this._setError(_normalizeAuthError(e));
@@ -385,9 +421,26 @@ export class AuthCore extends EventTarget {
    * `error=null` and had no signal that Authorization headers would fail
    * in local mode. Mirrors `getToken()`'s error contract — both paths
    * now surface Auth0 SDK failures uniformly through `error`.
+   *
+   * A different user (or the same user in another organization) is
+   * published as a sign-out followed by a sign-in, never as a plain
+   * `user-changed`. Everything built for the previous user hangs off
+   * `authenticated`: `AuthShell` closes the WebSocket that was opened with
+   * their token, and `<auth0-session>` connects again. Without the
+   * intermediate `false`, a popup login as somebody else changed `user`
+   * while the server kept running commands as the previous user.
    */
   private async _syncState(): Promise<void> {
     const isAuthenticated = await this._sdk.isAuthenticated();
+    if (
+      isAuthenticated &&
+      this._authenticated &&
+      !_sameIdentity(this._user, await this._sdk.getUser())
+    ) {
+      this._setAuthenticated(false);
+      this._setUser(null);
+      this._setToken(null);
+    }
     this._setAuthenticated(isAuthenticated);
 
     if (isAuthenticated) {
@@ -433,6 +486,11 @@ export class AuthCore extends EventTarget {
    * delegating, and propagating failure via promise rejection keeps
    * the asynchronous failure surface uniform across `login` /
    * `loginWithPopup` / `logout` / `connect`.
+   *
+   * `options` are Auth0 authorization parameters, except `appState`: that
+   * one is kept by the SDK for the way back and read from `appState` after
+   * the callback. Passed along with the others it would only show up in the
+   * /authorize URL as `appState=[object Object]` and be lost.
    */
   async login(options?: Record<string, any>): Promise<void> {
     if (!this._client) {
@@ -443,8 +501,10 @@ export class AuthCore extends EventTarget {
     this._setError(null);
 
     try {
+      const { appState, params } = _splitAppState(options);
       await this._sdk.loginWithRedirect({
-        authorizationParams: options,
+        authorizationParams: params,
+        ...(appState === undefined ? {} : { appState }),
       });
       // リダイレクト後は通常ここに到達しないが、到達した場合（テスト・SDK分岐）は
       // loading フラグを解除する
@@ -456,7 +516,8 @@ export class AuthCore extends EventTarget {
   }
 
   /**
-   * Login via popup window.
+   * Login via popup window. `appState` has no meaning here — the page is
+   * never left — so it is dropped rather than sent to Auth0 as a parameter.
    */
   async loginWithPopup(options?: Record<string, any>): Promise<void> {
     if (!this._client) {
@@ -468,7 +529,7 @@ export class AuthCore extends EventTarget {
 
     try {
       await this._sdk.loginWithPopup({
-        authorizationParams: options,
+        authorizationParams: _splitAppState(options).params,
       });
       await this._syncState();
       this._setLoading(false);
