@@ -27,7 +27,7 @@ Authentication state can be expressed declaratively in HTML, without writing OAu
 Auth0 runs in the browser. Your application reads the token from the element to attach `Authorization: Bearer` headers to outbound HTTP requests.
 
 - `authEl.token` returns the current access token.
-- `await authEl.getToken()` returns a fresh token.
+- `await authEl.getToken()` returns the current one, refreshing it first when it has expired.
 - Token is still omitted from the wcBindable surface (not reachable via `data-wcs` / `bind()`).
 
 Selected when no `mode` attribute is set and `remote-url` is either absent or the empty string `""`, or explicitly via `mode="local"`. This is the default.
@@ -43,7 +43,7 @@ Selected when no `mode` attribute is set and `remote-url` is either absent or th
 
 Selected by `mode="remote"`, or implicitly by setting `remote-url` to a **non-empty** value. An empty `remote-url=""` is treated as unset (see "Empty vs unset `remote-url`" in [README-REMOTE.md](README-REMOTE.md#mode)), so dynamic bindings that initially resolve to an empty string do not flip the element into remote mode prematurely. `mode="remote"` overrides this and forces remote mode even when `remote-url` is empty.
 
-Paired with `<auth0-session target="auth" core="app-core">`, which owns the three-stage readiness sequence (authenticated → connected → initial sync) and exposes a single `ready` signal for `data-wcs`. Core declarations are looked up via `registerCoreDeclaration("app-core", decl)` at bootstrap.
+Paired with `<auth0-session target="auth">`, which owns the three-stage readiness sequence (authenticated → connected → initial sync) and exposes a single `ready` signal for `data-wcs`. The server-side Core is described by the payload element nested inside it.
 
 ## Install
 
@@ -68,6 +68,6 @@ Remote deployments additionally need `@wc-bindable/remote`.
 
 - Auth0 SDK failures (`initialize` / `login` / `logout` / `getToken`) **do not reject** — they publish to `error` / `auth0-gate:error` and clear `loading`. Bind the state; do not `try / catch` these.
 - WebSocket I/O failures in remote mode (`connect` / `reconnect` / `refreshToken`) **do reject**. Wrap these calls, or use `<auth0-session>` which surfaces failures through its own state.
-- Precondition violations (missing `domain` / `client-id`, `getToken()` in remote mode, etc.) throw synchronously.
+- Precondition violations (missing `domain` / `client-id`, `getToken()` in remote mode, etc.) reject as well: every method of the element is async. They are mistakes in the calling code and do not show up in `error`.
 
 See [README-LOCAL.md §Error contract](README-LOCAL.md#error-contract) and [README-REMOTE.md §Error contract](README-REMOTE.md#error-contract) for details.

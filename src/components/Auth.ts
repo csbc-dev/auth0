@@ -1,10 +1,11 @@
 import type { ClientTransport } from "@wc-bindable/remote";
 import { config } from "../config.js";
-import { IWcBindable, AuthMode, AuthError, AuthUser } from "../types.js";
+import { IWcBindable, AuthMode, AuthError, AuthUser, ConnectionCloseInfo } from "../types.js";
 import { freezeWcBindable } from "../freezeWcBindable.js";
 import { AuthShell, DEFAULT_SCOPE } from "../shell/AuthShell.js";
 import { registerAutoTrigger, unregisterAutoTrigger } from "../autoTrigger.js";
 import { ERROR_PREFIX } from "../raiseError.js";
+import { reflectAttribute } from "../reflectAttribute.js";
 
 // Attributes whose value the Auth0 SPA SDK consumes ONCE at
 // construction time (`audience`, `scope`, `redirect-uri`, `cache-location`,
@@ -152,7 +153,7 @@ export class Auth extends HTMLElement {
   }
 
   set domain(value: string) {
-    this.setAttribute("domain", value);
+    reflectAttribute(this, "domain", value);
   }
 
   get clientId(): string {
@@ -160,7 +161,7 @@ export class Auth extends HTMLElement {
   }
 
   set clientId(value: string) {
-    this.setAttribute("client-id", value);
+    reflectAttribute(this, "client-id", value);
   }
 
   get redirectUri(): string {
@@ -168,7 +169,7 @@ export class Auth extends HTMLElement {
   }
 
   set redirectUri(value: string) {
-    this.setAttribute("redirect-uri", value);
+    reflectAttribute(this, "redirect-uri", value);
   }
 
   get audience(): string {
@@ -176,7 +177,7 @@ export class Auth extends HTMLElement {
   }
 
   set audience(value: string) {
-    this.setAttribute("audience", value);
+    reflectAttribute(this, "audience", value);
   }
 
   get scope(): string {
@@ -184,7 +185,7 @@ export class Auth extends HTMLElement {
   }
 
   set scope(value: string) {
-    this.setAttribute("scope", value);
+    reflectAttribute(this, "scope", value);
   }
 
   get cacheLocation(): "memory" | "localstorage" {
@@ -193,7 +194,7 @@ export class Auth extends HTMLElement {
   }
 
   set cacheLocation(value: "memory" | "localstorage") {
-    this.setAttribute("cache-location", value);
+    reflectAttribute(this, "cache-location", value);
   }
 
   get useRefreshTokens(): boolean {
@@ -217,9 +218,13 @@ export class Auth extends HTMLElement {
    * `attributeChangedCallback` (and currently has no effect because
    * the callback ignores anything not listed in the init-relevant
    * set), so the on-demand read is intentional.
+   *
+   * `popup="false"` opts out, like `use-refresh-tokens="false"` and
+   * `<auth0-session auto-connect="false">` do.
    */
   get popup(): boolean {
-    return this.hasAttribute("popup");
+    const v = this.getAttribute("popup");
+    return v !== null && v !== "false";
   }
 
   set popup(value: boolean) {
@@ -235,7 +240,7 @@ export class Auth extends HTMLElement {
   }
 
   set remoteUrl(value: string) {
-    this.setAttribute("remote-url", value);
+    reflectAttribute(this, "remote-url", value);
   }
 
   /**
@@ -274,7 +279,7 @@ export class Auth extends HTMLElement {
   }
 
   set mode(value: AuthMode) {
-    this.setAttribute("mode", value);
+    reflectAttribute(this, "mode", value);
   }
 
   // --- Output state (delegated to shell) ---
@@ -316,6 +321,24 @@ export class Auth extends HTMLElement {
   }
 
   /**
+   * How the last WebSocket connection ended: `{ code, reason }`, or `null`
+   * while one is open and after a logout. JS-only. See
+   * {@link AuthShell.closeInfo}.
+   */
+  get closeInfo(): ConnectionCloseInfo | null {
+    return this._shell.closeInfo;
+  }
+
+  /**
+   * The `appState` given to `login({ appState })`, once the redirect
+   * callback brought it back; `null` otherwise. JS-only. Read it after
+   * `connectedCallbackPromise`.
+   */
+  get appState(): unknown {
+    return this._shell.appState;
+  }
+
+  /**
    * Raw Auth0 client — exposed for advanced use only. Typed as
    * `unknown` because `@auth0/auth0-spa-js` is a peer dependency of
    * this package and the public API surface must not silently leak
@@ -351,7 +374,9 @@ export class Auth extends HTMLElement {
   }
 
   set trigger(value: boolean) {
-    const v = !!value;
+    // The string "false" is what an attribute-style binding writes for a
+    // `false` state value. It must not start a login.
+    const v = !!value && (value as unknown) !== "false";
     // Guard against double-trigger: a second `trigger=true` while a
     // previous login() is still in flight would queue a parallel
     // login() call (the `.finally()` handler has not yet fired, so

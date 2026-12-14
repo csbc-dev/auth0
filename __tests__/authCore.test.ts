@@ -843,4 +843,74 @@ describe("AuthCore", () => {
       expect(core.loading).toBe(false);
     });
   });
+
+  describe("redirect callback and identity", () => {
+    const options = { domain: "d", clientId: "c" };
+    async function createCore(overrides: Record<string, any>) {
+      const client = createMockAuth0Client(overrides);
+      const { createAuth0Client } = await import("@auth0/auth0-spa-js");
+      (createAuth0Client as any).mockResolvedValue(client);
+      return { core: new AuthCore(), client };
+    }
+    const saved = { search: globalThis.location.search, href: globalThis.location.href };
+    function setLocation(search: string, href: string): void {
+      Object.defineProperty(globalThis.location, "search", { value: search, configurable: true });
+      Object.defineProperty(globalThis.location, "href", { value: href, configurable: true });
+    }
+    const arriveWith = (query: string): void => setLocation(query, `http://localhost/${query}`);
+    afterEach(() => { setLocation(saved.search, saved.href); });
+
+    it("login() hands appState to the SDK instead of sending it to Auth0", async () => {
+      const { core, client } = await createCore({});
+      await core.initialize(options);
+      await core.login({ appState: { returnTo: "/orders/42" }, prompt: "login" });
+      expect(client.loginWithRedirect).toHaveBeenCalledWith({
+        authorizationParams: { prompt: "login" },
+        appState: { returnTo: "/orders/42" },
+      });
+      await core.loginWithPopup({ appState: { returnTo: "/" }, prompt: "login" });
+      expect(client.loginWithPopup).toHaveBeenCalledWith({ authorizationParams: { prompt: "login" } });
+    });
+
+    it("exposes the appState that came back with the callback", async () => {
+      arriveWith("?code=c&state=s");
+      const { core } = await createCore({
+        handleRedirectCallback: vi.fn().mockResolvedValue({ appState: { returnTo: "/orders/42" } }),
+      });
+      expect(core.appState).toBeNull();
+      await core.initialize(options);
+      expect(core.appState).toEqual({ returnTo: "/orders/42" });
+    });
+
+    it("a callback that fails does not sign out a user with a session", async () => {
+      // e.g. the `code` / `state` of another OAuth flow on the same page
+      arriveWith("?code=foreign&state=foreign");
+      const { core } = await createCore({
+        isAuthenticated: vi.fn().mockResolvedValue(true),
+        getUser: vi.fn().mockResolvedValue({ sub: "auth0|A" }),
+        handleRedirectCallback: vi.fn().mockRejectedValue(new Error("Invalid state")),
+      });
+      await core.initialize(options);
+      expect(core.authenticated).toBe(true);
+      expect(core.user).toEqual({ sub: "auth0|A" });
+      expect((core.error as Error).message).toBe("Invalid state");
+      expect(core.loading).toBe(false);
+    });
+
+    it.each([
+      ["another user", { sub: "auth0|B" }, [false, true]],
+      ["another organization", { sub: "auth0|A", org_id: "org_2" }, [false, true]],
+      ["the same user", { sub: "auth0|A" }, [true]],
+    ])("a popup login as %s publishes authenticated accordingly", async (_name, next, expected) => {
+      const getUser = vi.fn().mockResolvedValue({ sub: "auth0|A" });
+      const { core } = await createCore({ isAuthenticated: vi.fn().mockResolvedValue(true), getUser });
+      await core.initialize(options);
+      const seen: unknown[] = [];
+      core.addEventListener("auth0-gate:authenticated-changed", (e) => seen.push((e as CustomEvent).detail));
+      getUser.mockResolvedValue(next);
+      await core.loginWithPopup();
+      expect(seen).toEqual(expected);
+      expect(core.user).toEqual(next);
+    });
+  });
 });

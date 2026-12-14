@@ -8,7 +8,8 @@ import { ERROR_PREFIX, OWNERSHIP_ERROR_MARKER, isOwnershipError } from "../raise
 import { IWcBindable } from "../types.js";
 import { freezeWcBindable } from "../freezeWcBindable.js";
 import { getCoreDeclaration } from "../coreRegistry.js";
-import { currentAuthTransport, releaseAuthTransport } from "../shell/AuthShell.js";
+import { reflectAttribute } from "../reflectAttribute.js";
+import { currentAuthTransport, observeAuthTransport, releaseAuthTransport } from "../shell/AuthShell.js";
 import type { Auth } from "./Auth.js";
 
 /**
@@ -98,6 +99,12 @@ export class AuthSession extends HTMLElement {
   private _authEl: Auth | null = null;
   private _coreDecl: WcBindableDeclaration | null = null;
   private _payload: HTMLElement | null = null;
+  // The child `_startWatching()` discovered, kept for as long as the
+  // session watches its target. `_payload` is only the adoption of the
+  // current connection: a teardown clears it, and the next connection of
+  // the same watch — a login after a logout, another user — adopts the
+  // child again from here.
+  private _payloadSource: HTMLElement | null = null;
   // Tracks property and command names installed as own-properties on
   // `_payload` during the active session, so `_teardownProxy` can
   // remove only what we added (and not blast over user-set props).
@@ -109,6 +116,10 @@ export class AuthSession extends HTMLElement {
   // same property many times. Cleared with the other payload bookkeeping
   // on teardown.
   private _payloadMirrorSkipWarned = new Set<string>();
+  // The `error` a lost connection left behind. Kept to take it back when
+  // the user signs out: "the connection was lost, call start()" is no
+  // longer true then.
+  private _connectionLostError: Error | null = null;
   private _authListener: ((e: Event) => void) | null = null;
   private _connectedListener: ((e: Event) => void) | null = null;
   private _connectedCallbackPromise: Promise<void> = Promise.resolve();
@@ -153,7 +164,7 @@ export class AuthSession extends HTMLElement {
   }
 
   set target(value: string) {
-    this.setAttribute("target", value);
+    reflectAttribute(this, "target", value);
   }
 
   get core(): string {
@@ -161,7 +172,7 @@ export class AuthSession extends HTMLElement {
   }
 
   set core(value: string) {
-    this.setAttribute("core", value);
+    reflectAttribute(this, "core", value);
   }
 
   /**
@@ -181,7 +192,7 @@ export class AuthSession extends HTMLElement {
   }
 
   set url(value: string) {
-    this.setAttribute("url", value);
+    reflectAttribute(this, "url", value);
   }
 
   /** Whether to auto-connect when the target becomes authenticated (default true). */
@@ -201,7 +212,11 @@ export class AuthSession extends HTMLElement {
     return this._ready;
   }
 
-  /** `true` between `connect()` start and either `ready` or `error`. */
+  /**
+   * `true` between `connect()` start and either `ready` or `error` — the
+   * wait for the server's initial sync included, which starts only after
+   * the handshake.
+   */
   get connecting(): boolean {
     return this._connecting;
   }
@@ -386,6 +401,7 @@ export class AuthSession extends HTMLElement {
     // `_connect` from the previous cycle would race with the new one.
     this._unsubscribeAuth();
     this._teardown();
+    this._payloadSource = null;
     // Preserve a standing Connection Ownership violation (SPEC-REMOTE
     // §3.7 "surfaces the mistake immediately") across auto-restarts
     // triggered by attributeChangedCallback's microtask coalescer.
@@ -468,6 +484,7 @@ export class AuthSession extends HTMLElement {
         ));
         return;
       }
+      this._payloadSource = childPayload;
       this._payload = childPayload;
     } else {
       const coreKey = this.core;
@@ -504,6 +521,8 @@ export class AuthSession extends HTMLElement {
         void this._connect();
       } else {
         this._teardown();
+        if (this._connectionLostError && this._error === this._connectionLostError) this._setError(null);
+        this._connectionLostError = null;
       }
     };
     this._authListener = listener;
@@ -531,11 +550,30 @@ export class AuthSession extends HTMLElement {
     //
     // A `false` that the session's own `_releaseConnection()` caused is
     // skipped: the session is giving that connection back on purpose.
+    //
+    // The loss is published as `error`. The session does not reconnect by
+    // itself — whether and how often to retry is the application's call —
+    // so without the error it read `ready` / `connecting` / `error` =
+    // false / false / null, exactly like a session nobody has signed in to.
+    // `closeInfo` is `null` for the two closes that need no reaction: a
+    // logout, and another user signing in (the `authenticated` transition
+    // that follows starts the next run).
     const connectedListener = (e: Event): void => {
       if (this._releasingConnection) return;
       const next = (e as CustomEvent).detail;
       if (next === false && (this._transport || this._ready || this._connecting)) {
+        const info = auth.closeInfo;
         this._teardown();
+        if (info) {
+          this._connectionLostError = Object.assign(
+            new Error(
+              `${ERROR_PREFIX} <auth0-session>: the connection was lost (close code ${info.code}` +
+              `${info.reason ? `, "${info.reason}"` : ""}). Call start() to connect again.`,
+            ),
+            { closeCode: info.code, closeReason: info.reason },
+          );
+          this._setError(this._connectionLostError);
+        }
       }
     };
     this._connectedListener = connectedListener;
@@ -619,6 +657,7 @@ export class AuthSession extends HTMLElement {
       return;
     }
 
+    this._payload = this._payloadSource;
     this._setError(null);
     this._setConnecting(true);
     const myGen = this._generation;
@@ -681,7 +720,37 @@ export class AuthSession extends HTMLElement {
 
       this._transport = transport;
 
-      const proxy = createRemoteCoreProxy(decl, transport);
+      // `null` until `createRemoteCoreProxy()` has returned: it can give the
+      // transport up itself (its first send fails), and then it throws too.
+      let proxy: RemoteCoreProxy | null = null;
+      const live = (): boolean => proxy !== null && this._proxy === proxy && this._generation === myGen;
+      const becomeReady = (): void => {
+        queueMicrotask(() => {
+          if (!live() || this._ready) return;
+          this._setConnecting(false);
+          this._setReady(true);
+        });
+      };
+      observeAuthTransport(transport, {
+        // A Core that declares no properties (commands only) never fires a
+        // property event, so its `sync` response is the ready signal.
+        onSync: () => {
+          if (decl.properties.length === 0) becomeReady();
+        },
+        // The proxy gives up on a server that does not answer `sync`
+        // (30 seconds), or whose answer it must refuse. It can only log
+        // that; unless the session fails with it, `connecting` never ends.
+        onAbandoned: () => {
+          if (!live()) return;
+          this._teardown();
+          this._setError(new Error(
+            `${ERROR_PREFIX} <auth0-session>: the server did not complete the initial sync ` +
+            "(no answer in time, or one the proxy had to refuse — see the console). Call start() to try again.",
+          ));
+        },
+      });
+
+      proxy = createRemoteCoreProxy(decl, transport);
       this._proxy = proxy;
 
       // Install command forwarders on the payload child up-front, before
@@ -735,11 +804,7 @@ export class AuthSession extends HTMLElement {
 
         if (firstBatch) {
           firstBatch = false;
-          queueMicrotask(() => {
-            if (this._proxy === proxy && this._generation === myGen) {
-              this._setReady(true);
-            }
-          });
+          becomeReady();
         }
       });
       // If `_teardown()` ran synchronously inside bind(), the proxy is
@@ -758,6 +823,7 @@ export class AuthSession extends HTMLElement {
       }
       this._unbind = myUnbind;
     } catch (err) {
+      let announceReset = (): void => {};
       // Swallow errors from a superseded attempt — reporting them would
       // clobber state the active teardown has already reset.
       if (this._generation === myGen) {
@@ -766,7 +832,7 @@ export class AuthSession extends HTMLElement {
         // synchronously up to its first await, adopting the payload
         // again), and a `_teardownProxy()` that ran after the dispatch
         // would wipe the new run's state.
-        this._teardownProxy();
+        announceReset = this._teardownProxy();
         this._setError(err instanceof Error ? err : new Error(String(err)));
         // Settle `connecting` before the release below (rather than in
         // `finally`), so the session reads idle by the time the target
@@ -785,12 +851,11 @@ export class AuthSession extends HTMLElement {
       // logout. This also runs for a superseded attempt: its transport
       // was never handed to a live session either.
       if (transport) this._releaseConnection(transport);
+      announceReset();
     } finally {
-      // Only clear `connecting` if our generation is still active.
-      // A teardown that fired during the await already flipped it to
-      // false; stepping on that would produce a spurious false→true→false
-      // transition for listeners.
-      if (this._generation === myGen) this._setConnecting(false);
+      // `connecting` is NOT cleared here: after a successful handshake the
+      // session is still waiting for the initial sync. `becomeReady()`, the
+      // failure path above and `_teardown()` each end it.
       // Let a newer attempt waiting on this one proceed. By now any
       // connection this attempt no longer needs has been given back.
       if (this._connectAttempt === attempt) this._connectAttempt = null;
@@ -841,7 +906,7 @@ export class AuthSession extends HTMLElement {
     this._generation++;
     // Captured before `_teardownProxy()` drops the reference.
     const transport = this._transport;
-    this._teardownProxy();
+    const announceReset = this._teardownProxy();
     if (this._ready) this._setReady(false);
     if (this._connecting) this._setConnecting(false);
     // The session's end — logout / `authenticated=false`, transport loss,
@@ -855,9 +920,13 @@ export class AuthSession extends HTMLElement {
     // closed the connection, and the release closes and announces
     // nothing more.
     if (transport) this._releaseConnection(transport);
+    // After the release: a listener may call `start()`, which needs the
+    // target's connection slot to be free.
+    announceReset();
   }
 
-  private _teardownProxy(): void {
+  /** Returns a function that announces the payload's reset; see `_uninstallPayloadForwarders`. */
+  private _teardownProxy(): () => void {
     if (this._unbind) {
       this._unbind();
       this._unbind = null;
@@ -868,7 +937,7 @@ export class AuthSession extends HTMLElement {
     // members are left untouched. Cleanup runs even when `_proxy` /
     // `_transport` are already null because we may have installed
     // command forwarders before the first sync.
-    this._uninstallPayloadForwarders();
+    const announceReset = this._uninstallPayloadForwarders();
     this._payload = null;
     // NB: only the references are dropped here. Closing the connection
     // is up to the callers — `_teardown()` and `_connect()`'s failure
@@ -876,6 +945,7 @@ export class AuthSession extends HTMLElement {
     // session's state is cleared.
     this._proxy = null;
     this._transport = null;
+    return announceReset;
   }
 
   /**
@@ -1134,14 +1204,28 @@ export class AuthSession extends HTMLElement {
     }
   }
 
-  private _uninstallPayloadForwarders(): void {
+  /**
+   * Undo what the session installed on the payload child.
+   *
+   * Returns a function that fires the declared event of every mirrored
+   * property that went away, with the value the child reads now (normally
+   * `undefined`, which a CustomEvent delivers as `null`). The caller runs
+   * it last, once the session's own state is settled and its connection
+   * given back, so that a listener sees `ready === false` first. Without
+   * these events the values disappeared from the child but not from
+   * whatever was bound to it: a page kept showing the previous user's data
+   * after a logout.
+   */
+  private _uninstallPayloadForwarders(): () => void {
     this._payloadMirrorSkipWarned.clear();
     const payload = this._payload;
+    const decl = this._coreDecl;
     if (!payload) {
       this._payloadInstalledProps.length = 0;
       this._payloadInstalledCmds.length = 0;
-      return;
+      return () => {};
     }
+    const reset: string[] = [];
     // Property mirrors — delete every name we installed (no identity
     // check). Mirrored values are generic primitives (numbers, strings,
     // user objects), so an identity check would be unreliable: a user
@@ -1157,6 +1241,7 @@ export class AuthSession extends HTMLElement {
       const desc = Object.getOwnPropertyDescriptor(payload, propName);
       if (desc && desc.configurable) {
         try { delete (payload as unknown as Record<string, unknown>)[propName]; } catch { /* noop */ }
+        reset.push(propName);
       }
     }
     this._payloadInstalledProps.length = 0;
@@ -1173,6 +1258,16 @@ export class AuthSession extends HTMLElement {
       }
     }
     this._payloadInstalledCmds.length = 0;
+
+    return () => {
+      for (const prop of decl?.properties ?? []) {
+        if (!reset.includes(prop.name)) continue;
+        payload.dispatchEvent(new CustomEvent(prop.event, {
+          detail: (payload as unknown as Record<string, unknown>)[prop.name],
+          bubbles: true,
+        }));
+      }
+    };
   }
 
   /**

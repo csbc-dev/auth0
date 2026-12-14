@@ -106,7 +106,9 @@ export async function createExampleServer({
     server: httpServer,
     auth0Domain: domain,
     auth0Audience: audience,
-    allowedOrigins,
+    // An empty list is an error here; leaving the option out accepts any
+    // origin (dev only — see the warning above).
+    allowedOrigins: allowedOrigins.length > 0 ? allowedOrigins : undefined,
     createCores,
     onTokenRefresh,
     onEvent,

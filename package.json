@@ -33,7 +33,8 @@
     "README-LOCAL.md",
     "README-REMOTE.md",
     "SPEC-REMOTE.md",
-    "docs"
+    "docs",
+    "!docs/branch-ledger"
   ],
   "scripts": {
     "prepack": "npm run build",

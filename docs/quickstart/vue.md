@@ -100,16 +100,19 @@ import type { Auth, AuthValues } from "@csbc-dev/auth0";
 const env = import.meta.env;
 const redirectUri = window.location.origin;
 
-const { ref: authRef, values } = useWcBindable<Auth, AuthValues>();
+// Keep `ref` inside the object: as a top-level binding the template would
+// unwrap it, and `:ref` would receive its value (null) instead of the ref.
+const gate = useWcBindable<Auth, AuthValues>();
+const { values } = gate;
 
-function login()  { authRef.value?.login(); }
-function logout() { authRef.value?.logout({ logoutParams: { returnTo: redirectUri } }); }
+function login()  { gate.ref.value?.login(); }
+function logout() { gate.ref.value?.logout({ logoutParams: { returnTo: redirectUri } }); }
 </script>
 
 <template>
   <main>
     <auth0-gate
-      :ref="authRef"
+      :ref="gate.ref"
       :domain="env.VITE_AUTH0_DOMAIN"
       :client-id="env.VITE_AUTH0_CLIENT_ID"
       :audience="env.VITE_AUTH0_AUDIENCE"
@@ -153,15 +156,16 @@ import { ref, watch } from "vue";
 import { useWcBindable } from "@wc-bindable/vue";
 import type { Auth, AuthValues } from "@csbc-dev/auth0";
 
-const { ref: authRef, values } = useWcBindable<Auth, AuthValues>();
+// The same `gate` that the template hands to <auth0-gate :ref="gate.ref" />
+const gate = useWcBindable<Auth, AuthValues>();
 const data = ref<unknown>(null);
 
-watch(() => values.authenticated, async (signedIn) => {
-  if (!signedIn || !authRef.value) {
+watch(() => gate.values.authenticated, async (signedIn) => {
+  if (!signedIn || !gate.ref.value) {
     data.value = null;
     return;
   }
-  const token = await authRef.value.getToken();
+  const token = await gate.ref.value.getToken();
   if (!token) return;
   const res = await fetch("/api/me", {
     headers: { Authorization: `Bearer ${token}` },
@@ -180,22 +184,26 @@ watch(() => values.authenticated, async (signedIn) => {
 ### Triggering login programmatically
 
 ```ts
-authRef.value?.login();                       // redirect (default)
-authRef.value?.login({ appState: { ... } });
+gate.ref.value?.login();                       // redirect (default)
+gate.ref.value?.login({ appState: { returnTo: location.pathname } });
+
+// after the redirect
+await gate.ref.value?.connectedCallbackPromise;
+gate.ref.value?.appState;                      // { returnTo: "..." }, or null
 ```
 
 For popup mode, add `popup` to the element:
 
 ```vue
-<auth0-gate :ref="authRef" popup ... />
+<auth0-gate :ref="gate.ref" popup ... />
 ```
 
 ### Reading state imperatively
 
 ```ts
-authRef.value?.authenticated;
-authRef.value?.user;
-await authRef.value?.connectedCallbackPromise;   // wait for init
+gate.ref.value?.authenticated;
+gate.ref.value?.user;
+await gate.ref.value?.connectedCallbackPromise;   // wait for init
 ```
 
 ### Errors

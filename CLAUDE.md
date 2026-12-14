@@ -120,7 +120,7 @@ Case C is not a deviation from CSBC but a **first-class case**. It arises whenev
 - **Local mode (Case A)**: Auth0 authentication decisions (SDK initialization, login/logout, token acquisition and refresh, session state) live inside `AuthCore` (Core, `EventTarget`) in the browser. Because it depends on the Auth0 SPA SDK and on `globalThis.location` / `globalThis.history` (redirect callbacks), this Core is browser-pinned. `<auth0-gate>` (Shell, `HTMLElement`) exposes `authenticated` / `user` / `loading` / `error` to the DOM as bindable state, while `token` is intentionally excluded from the `data-wcs` surface for safety.
 - **Remote mode (Case B1)**: The application's own Core lives on the server, and `<auth0-gate>` acts as a gatekeeper for the authenticated WebSocket handshake. The access token stays inside the Shell and only crosses the wire during the handshake and during in-band `auth:refresh`. Application JS never sees the token (`getToken()` throws and `token` is `null`). Combined with `<auth0-session>`, the three-stage readiness sequence (authenticated → connected → initial sync) is collapsed into a single `ready` signal.
 
-A server-side helper bundle is provided as `@csbc-dev/auth0/server` (`createAuthenticatedWSS` / `handleConnection` / `verifyAuth0Token` / `extractTokenFromProtocol` / `createAuthConfigHandler` / `UserCore`), which wraps `@wc-bindable/remote`'s `RemoteShellProxy` and injects token verification, expiry handling, and declarative authorization middleware. `createAuthenticatedWSS` can either own its port or attach to an existing `http.Server` via `{ server }` (alongside your own HTTP routes), optionally mount config discovery via `exposeAuthConfig`, and run an opt-in WS keepalive via `heartbeatMs`; `createAuthConfigHandler` is the framework-agnostic primitive behind config discovery (see [docs/patterns/server-config-discovery.md](docs/patterns/server-config-discovery.md)).
+A server-side helper bundle is provided as `@csbc-dev/auth0/server` (`createAuthenticatedWSS` / `handleConnection` / `verifyAuth0Token` / `extractTokenFromProtocol` / `createAuthConfigHandler` / `UserCore`), which wraps `@wc-bindable/remote`'s `RemoteShellProxy` and injects token verification, expiry handling, and declarative authorization (`requiresPermission` on a command, SPEC-REMOTE §5.3.1). `createAuthenticatedWSS` can either own its port or attach to an existing `http.Server` via `{ server }` (alongside your own HTTP routes), optionally mount config discovery via `exposeAuthConfig`, and run an opt-in WS keepalive via `heartbeatMs`; `createAuthConfigHandler` is the framework-agnostic primitive behind config discovery (see [docs/patterns/server-config-discovery.md](docs/patterns/server-config-discovery.md)).
 
 Reference: [csbc-dev/arch (formerly hawc)](https://github.com/csbc-dev/arch/blob/main/README.md)
 
@@ -154,7 +154,8 @@ src/
 ├── autoTrigger.ts        Auto-launches login on URL callback detection
 ├── jwtPayload.ts         JWT decode / expiry helpers
 ├── protocolPrefix.ts     Constant for the WebSocket subprotocol prefix
-├── raiseError.ts         Helper for dispatching error events
+├── raiseError.ts         Error helpers (prefix, ownership marker, token errors)
+├── reflectAttribute.ts   Property → attribute; null / undefined remove it
 ├── core/
 │   └── AuthCore.ts       EventTarget Core that drives the Auth0 SDK (the decision-maker in local mode)
 ├── shell/
@@ -184,7 +185,16 @@ src/
 
 - Auth0 SDK failures (`initialize` / `login` / `logout` / `getToken`) **do not reject** — they publish to `error` / `auth0-gate:error` and clear `loading`. Consumers should bind the state, not wrap calls in `try/catch`.
 - WebSocket I/O failures in remote mode (`connect` / `reconnect` / `refreshToken`) **do reject**. Wrap them when calling directly, or pick them up from `<auth0-session>`'s state.
-- Precondition violations (missing `domain` / `client-id`, calling `getToken()` in remote mode, etc.) throw synchronously.
+- Precondition violations (missing `domain` / `client-id`, calling `getToken()` in remote mode, etc.) reject on the element, whose methods are all async. Only `AuthCore.initialize()` / `AuthShell.initialize()` throw synchronously.
+- What a rejected `connect` / `reconnect` / `refreshToken` carries is a contract (SPEC-REMOTE §3.4.3): `error` + `cause` from the Auth0 SDK, `code` from the server, `closeCode` + `closeReason` from the WebSocket. The scheduler applications copy from §3.4.1 branches on these. Do not go back to bare `Error`s.
+- `AuthShell._closeWebSocket()` ends a transport with `shutdown()`, not `dispose()`. `dispose()` only detaches, so the `RemoteCoreProxy` never learned of the close: `proxy.reconnect()` refused the replacement transport ("already connected") and calls in flight waited 30 seconds for their timeout.
+- `closeInfo` is `null` for exactly the two closes that need no reaction: a logout, and another user signing in. `<auth0-session>` relies on that to tell a lost connection (published as `error`) from these. It never reconnects by itself.
+- No connection outlives the authentication it was opened with. `AuthCore._syncState()` publishes a different user or organization as `authenticated` `false` then `true`, and `AuthShell`'s relay closes the connection on the `false`. Do not "optimize" the intermediate `false` away: without it the server kept running commands as the previous user.
+- `<auth0-session>` keeps the discovered payload child in `_payloadSource` for the whole watch and adopts it again in every `_connect()`. `_payload` is cleared by each teardown.
+- `connecting` ends in `becomeReady()`, in `_connect()`'s failure path or in `_teardown()` — not when the handshake is done.
+- On the server, application callbacks never decide the fate of the process or of the connection by failing: `onEvent` goes through `_safeObserver()` (it runs for unauthenticated clients), `onConnectionClose` through `closeCore()`, and a `createCores` failure closes with `1011` and is reported as `core:failure`. Never swallow one silently.
+- `handleConnection()` listens to the socket before its first `await`. Keep it that way: the client's `sync` arrives while the token is being verified.
+- Server options are validated at startup (`src/server/validateOptions.ts`), because the bad values used to fail open: `[]` as `allowedOrigins`, `NaN` as a duration, a misspelt policy.
 - `<auth0-session>`'s payload mirror (`_mirrorToPayload` / `_writePayloadMirror`) runs inside the `bind()` callback and **must never throw**. When the application has locked a mirrored property (`configurable: false`, seal / freeze, non-extensible), the mirror assigns the value if the property is still writable. Otherwise it writes nothing, does not re-dispatch the event, and skips the property with one `console.warn` per property per session. Do not "simplify" this to an unconditional `defineProperty`: a throw there leaves `ready` false or fails the whole session.
 - `<auth0-session>` owns exactly the connection it got from `authEl.connect()`, including every `authEl.reconnect()` replacement of it. `AuthShell` keys each transport it hands out to a `ConnectionRecord` in the module-private `_connections` WeakMap. `connect()` starts a new record; `reconnect()` joins the record of the transport it replaces (captured before its first await) and moves `record.current` forward. `session.transport` resolves through the package-internal `currentAuthTransport()`. The session gives its connection back through the package-internal `releaseAuthTransport()` (`src/shell/AuthShell.ts`, not exported from the entry point) whenever the session ends:
   - `_teardown()`: logout / `authenticated=false`, transport loss, element removal or remount, `start()`.
@@ -212,6 +222,8 @@ src/
 | `npm run test:coverage` | Runs with V8 coverage (`src/types.ts`, `src/index.ts`, `src/server/index.ts`, `src/auto/**/*.d.ts` are excluded) |
 
 The test environment uses `happy-dom` (see [vitest.config.ts](vitest.config.ts) and [__tests__/setup.ts](__tests__/setup.ts)). Unit tests (`authCore.test.ts` / `authShell.test.ts` and others), an E2E test (`e2e.test.ts`), and server-side tests (`__tests__/server/`) live under `__tests__/`.
+
+`liveSession.test.ts` joins the real elements, the real `RemoteCoreProxy` and the real `handleConnection()` over an in-memory WebSocket pair. `authSession.test.ts` replaces the proxy and therefore cannot see how they behave together; put anything that crosses that boundary in the former. It also runs the code blocks of SPEC-REMOTE §3.4.1 and README-REMOTE "Recovering a lost session" as they are written, found by a marker string in each block.
 
 ### Dependency notes
 

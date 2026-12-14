@@ -24,8 +24,10 @@ type Custom<T> = DetailedHTMLProps<HTMLAttributes<T>, T> & {
   "remote-url"?: string;
   mode?: "local" | "remote";
   "cache-location"?: "memory" | "localstorage";
-  "use-refresh-tokens"?: string | boolean;
-  popup?: string | boolean;
+  // "false", not {false}: React leaves an attribute out when its value is
+  // `false`, and leaving these two out means `true`.
+  "use-refresh-tokens"?: "true" | "false";
+  popup?: boolean;
 };
 
 declare module "react" {
@@ -42,7 +44,7 @@ declare module "react" {
         // because it is a valid attribute of the real <auth0-session> element.
         core?: string;
         url?: string;
-        "auto-connect"?: string | boolean;
+        "auto-connect"?: "true" | "false";
       };
       "app-core-facade": DetailedHTMLProps<HTMLAttributes<HTMLElement>, HTMLElement>;
     }

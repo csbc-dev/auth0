@@ -1652,9 +1652,11 @@ describe("AuthSession (auth0-session)", () => {
         expect(MockSocket.instances[0].closeCode).toBe(1000);
         expect(authEl.connected).toBe(true);
         expect(connectedEvents).toEqual([true, false, true]);
-        // The restart reads `connecting` throughout its wait.
-        expect(connectingEvents).toEqual([true, false, true, false]);
+        // The restart reads `connecting` throughout its wait, the one for
+        // the initial sync included.
+        expect(connectingEvents).toEqual([true, false, true]);
         await expectSynced(el);
+        expect(connectingEvents).toEqual([true, false, true, false]);
       });
 
       it("a restart begun after the handshake opened, but before the session resumed from it, waits instead of failing ownership", async () => {
@@ -1911,7 +1913,7 @@ describe("AuthSession (auth0-session)", () => {
           }],
           ["logout()", async (authEl: Auth) => { await authEl.logout(); }],
           ["a server close", () => { MockSocket.instances[1].close(4401, "Session expired"); }],
-        ])("%s ends the session with the replacement closed exactly once and announced once", async (_name, end) => {
+        ])("%s ends the session with the replacement closed exactly once and announced once", async (name, end) => {
           const { authEl, connectedEvents, el } = await mountReconnectedSession();
 
           await end(authEl);
@@ -1923,7 +1925,9 @@ describe("AuthSession (auth0-session)", () => {
           expect(el.ready).toBe(false);
           expect(el.proxy).toBeNull();
           expect(el.transport).toBeNull();
-          expect(el.error).toBeNull();
+          // Only the close nobody here asked for is an error.
+          if (name === "a server close") expect(el.error).toMatchObject({ closeCode: 4401 });
+          else expect(el.error).toBeNull();
         });
 
         it("several reconnects in a row: the session owns the latest replacement", async () => {
@@ -2471,11 +2475,13 @@ describe("AuthSession (auth0-session)", () => {
       await Promise.resolve();
 
       expect(el.proxy).not.toBeNull();
-      expect(el.connecting).toBe(false);
+      // Still waiting for the initial sync.
+      expect(el.connecting).toBe(true);
 
       // And sync completion still drives ready=true on the fresh proxy.
       (el.proxy as any)._simulateSync({ currentUser: null, items: [] });
       await Promise.resolve();
+      expect(el.connecting).toBe(false);
       expect(el.ready).toBe(true);
     });
 
