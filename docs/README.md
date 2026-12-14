@@ -28,6 +28,12 @@ Cross-cutting recipes that apply on top of any framework / mode.
 |---|---|
 | Local-mode token exposure and when to prefer remote mode | [security/local-mode-threat-model.md](security/local-mode-threat-model.md) |
 
+## Review records
+
+| Record | Doc |
+|---|---|
+| Specification gaps found with a branch ledger, 2026-12-15 (Japanese, English summary; not part of the npm package) | [branch-ledger/README.md](branch-ledger/README.md) |
+
 ## When to pick Local vs Remote
 
 | | Local mode (these docs) | Remote mode ([README-REMOTE.md](../README-REMOTE.md)) |
